@@ -1,0 +1,40 @@
+[package]
+workspace = "../.."
+name = "ycall-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+bytes.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+argon2 = "0.5"
+p256 = { version = "=0.13.2", features = ["ecdsa"] }
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+rpassword = "7"
+image = { version = "=0.25.8", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+snow = { version = "=0.10.0", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+tokio-tungstenite = "0.29"
+reqwest = { version = "=0.13.5", default-features = false, features = ["json"] }
+

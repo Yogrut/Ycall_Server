@@ -1,0 +1,2133 @@
+use crate::permissions::{AccessState, Capability::*};
+use crate::{
+    config::Config,
+    files::{self, Access, Direction, FileKind, FileLocation, Files},
+    identity,
+    media::{OpusPacket, MAX_PACKET_AGE, TRACKS},
+    protocol::{
+        Channel, ChannelKind, ChannelPasswordChange, Command, Event, ManagementCommand, Member,
+        ServerConfig, ServerInfo, ServerSettings, Snapshot, VERSION,
+    },
+    store::{AdminActor, Busy, Rejected, Store},
+};
+use anyhow::{bail, Context, Result};
+use axum::{
+    extract::{
+        ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
+        ConnectInfo, State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use futures::{SinkExt, StreamExt};
+use rand::RngCore;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+mod native;
+
+#[derive(Clone)]
+struct Frame {
+    slot: usize,
+    uid: String,
+    publisher: String,
+    packet: OpusPacket,
+    source: CancellationToken,
+    transmission: Arc<AtomicU64>,
+    epoch: u64,
+    at: Instant,
+    priority: Arc<AtomicBool>,
+}
+struct Room {
+    channel: Channel,
+    media: broadcast::Sender<Frame>,
+}
+struct Hub {
+    server: ServerConfig,
+    rooms: Vec<Room>,
+    sessions: HashMap<String, Arc<Session>>,
+}
+struct Session {
+    token: String,
+    files: RwLock<FileScope>,
+    access: RwLock<AccessState>,
+    priority: Arc<AtomicBool>,
+    member: RwLock<Member>,
+    out: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+    reason: Arc<RwLock<String>>,
+    send: AtomicBool,
+    receive: AtomicBool,
+    speak: AtomicBool,
+    transmission: Arc<AtomicU64>,
+    muted: RwLock<HashSet<String>>,
+    voice: Mutex<Option<native::NativeRun>>,
+}
+struct FileScope {
+    channel: CancellationToken,
+    upload: CancellationToken,
+    // Revoking channel-file upload must not interrupt message attachments.
+    message: CancellationToken,
+    message_read: CancellationToken,
+    download: CancellationToken,
+}
+impl FileScope {
+    fn new(parent: &CancellationToken) -> Self {
+        let channel = parent.child_token();
+        Self {
+            upload: channel.child_token(),
+            message: channel.child_token(),
+            message_read: channel.child_token(),
+            download: channel.child_token(),
+            channel,
+        }
+    }
+}
+struct PendingCommand {
+    command: Command,
+    voice_cancel: CancellationToken,
+}
+pub struct App {
+    pub config: Config,
+    pub store: Store,
+    pub files: Files,
+    server_id: String,
+    hub: Mutex<Hub>,
+    sockets: Arc<Semaphore>,
+    pub(crate) auth: Arc<Semaphore>,
+    pub(crate) management: crate::management::Operations,
+    attempts: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    media: native::NativeUdp,
+    pub shutdown: CancellationToken,
+    pub dropped_media: AtomicU64,
+    queue_samples: AtomicU64,
+    queue_micros: AtomicU64,
+    queue_max_micros: AtomicU64,
+}
+impl Session {
+    fn can(&self, cap: crate::permissions::Capability, channel: &str) -> bool {
+        self.access.read().unwrap().can(cap, Some(channel))
+    }
+
+    fn emit(&self, event: Event) {
+        if self.out.try_send(event).is_err() {
+            self.end("客户端接收过慢，连接已结束");
+        }
+    }
+    fn end(&self, message: &str) {
+        *self.reason.write().unwrap() = message.into();
+        self.cancel.cancel();
+    }
+    async fn stop_voice(&self) {
+        // Invalidate queued media and pending handshakes before joining their owner.
+        self.transmission.fetch_add(1, Ordering::AcqRel);
+        self.send.store(false, Ordering::Release);
+        if let Some(run) = self.voice.lock().await.take() {
+            run.stop().await;
+        }
+    }
+}
+impl App {
+    pub async fn new(config: Config, store: Store) -> Result<Arc<Self>> {
+        let files = Files::open(&store).await?;
+        let server_id = store.server_id().await?;
+        let server = store.server_config().await?;
+        let media = native::NativeUdp::bind(
+            SocketAddr::new(config.media_bind, config.media_port),
+            config.media_public,
+        )
+        .await?;
+        store.cleanup_channels(None).await?;
+        let rooms = store
+            .channels()
+            .await?
+            .into_iter()
+            .map(|channel| Room {
+                channel,
+                media: broadcast::channel(16).0,
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            config,
+            store,
+            files,
+            server_id,
+            hub: Mutex::new(Hub {
+                server,
+                rooms,
+                sessions: HashMap::new(),
+            }),
+            sockets: Arc::new(Semaphore::new(40)),
+            auth: Arc::new(Semaphore::new(2)),
+            management: crate::management::Operations::default(),
+            attempts: std::sync::Mutex::new(HashMap::new()),
+            media,
+            shutdown: CancellationToken::new(),
+            dropped_media: AtomicU64::new(0),
+            queue_samples: AtomicU64::new(0),
+            queue_micros: AtomicU64::new(0),
+            queue_max_micros: AtomicU64::new(0),
+        }))
+    }
+    pub(crate) async fn attempt(&self, ip: IpAddr) -> bool {
+        let limit = self.hub.lock().await.server.flood.connections_per_minute as usize;
+        let now = Instant::now();
+        let mut all = self.attempts.lock().unwrap();
+        all.retain(|_, q| {
+            q.back()
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+        });
+        if !all.contains_key(&ip) && all.len() >= 1024 {
+            return false;
+        }
+        let q = all.entry(ip).or_default();
+        while q
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            q.pop_front();
+        }
+        if q.len() >= limit {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+    pub async fn drain(&self) -> Result<()> {
+        self.shutdown.cancel();
+        // Each socket owns removal and media cleanup. This bound also handles a stuck transport.
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if self.hub.lock().await.sessions.is_empty()
+                    && self.management.idle()
+                    && self.files.idle()
+                    && self.store.idle()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        self.media.close().await;
+        if result.is_ok() {
+            self.files.close();
+        }
+        result.context("会话、文件或管理操作清理超时")
+    }
+    pub(crate) async fn file_access(
+        &self,
+        token: &str,
+        channel: &str,
+        direction: Option<Direction>,
+    ) -> std::result::Result<Access, files::Error> {
+        if self.shutdown.is_cancelled() {
+            return Err(files::shutting_down());
+        }
+        let hub = self.hub.lock().await;
+        let session = checked_file_session(&hub, token, channel, direction)?;
+        let scope = session.files.read().unwrap();
+        let cancel = match direction {
+            Some(Direction::Upload) => &scope.upload,
+            Some(Direction::Message) => &scope.message,
+            Some(Direction::MessageRead) => &scope.message_read,
+            Some(Direction::Rename) => &scope.channel,
+            Some(Direction::Download) => &scope.download,
+            Some(Direction::Delete) => &scope.channel,
+            None => &scope.channel,
+        }
+        .clone();
+        Ok(Access {
+            token: token.to_owned(),
+            channel: channel.to_owned(),
+            cancel,
+        })
+    }
+    pub(crate) async fn reserve_file(
+        &self,
+        access: &Access,
+        id: String,
+        location: FileLocation,
+        kind: FileKind,
+    ) -> std::result::Result<bool, files::Error> {
+        let hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        let session = checked_file_session(
+            &hub,
+            &access.token,
+            &access.channel,
+            Some(kind.upload_direction()),
+        )?;
+        let own = session.member.read().unwrap().clone();
+        Ok(self
+            .store
+            .reserve_file(access.channel.clone(), id, location, kind, own.uid)
+            .await?)
+    }
+    pub(crate) async fn create_directory(
+        &self,
+        access: &Access,
+        location: FileLocation,
+    ) -> std::result::Result<(), files::Error> {
+        let hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        checked_file_session(
+            &hub,
+            &access.token,
+            &access.channel,
+            Some(Direction::Upload),
+        )?;
+        Ok(self
+            .store
+            .create_directory(access.channel.clone(), location)
+            .await?)
+    }
+    pub(crate) async fn delete_directory(
+        &self,
+        access: &Access,
+        directory: String,
+    ) -> std::result::Result<(), files::Error> {
+        let hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        checked_file_session(
+            &hub,
+            &access.token,
+            &access.channel,
+            Some(Direction::Delete),
+        )?;
+        Ok(self
+            .store
+            .delete_directory(access.channel.clone(), directory)
+            .await?)
+    }
+    pub(crate) async fn rename_file(
+        &self,
+        access: &Access,
+        id: String,
+        name: String,
+    ) -> std::result::Result<(), files::Error> {
+        let _hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        checked_file_session(
+            &_hub,
+            &access.token,
+            &access.channel,
+            Some(Direction::Rename),
+        )?;
+        self.store
+            .rename_file(access.channel.clone(), id, name)
+            .await
+            .map_err(files::Error::from)
+    }
+    pub(crate) async fn begin_file_delete(
+        &self,
+        access: &Access,
+        id: String,
+    ) -> std::result::Result<(), files::Error> {
+        let hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        checked_file_session(
+            &hub,
+            &access.token,
+            &access.channel,
+            Some(Direction::Delete),
+        )?;
+        if self
+            .store
+            .mark_file_deleted(access.channel.clone(), id.clone())
+            .await?
+            .is_none()
+        {
+            return Err(files::not_found());
+        }
+        self.files.invalidate(&id);
+        Ok(())
+    }
+    pub(crate) async fn file_deleted(&self, channel: &str, id: String) {
+        let hub = self.hub.lock().await;
+        for session in hub
+            .sessions
+            .values()
+            .filter(|s| s.member.read().unwrap().channel == channel && s.can(ListFiles, channel))
+        {
+            session.emit(Event::FileDeleted {
+                channel: channel.to_owned(),
+                file: id.clone(),
+            });
+        }
+    }
+    pub(crate) async fn finish_file(
+        &self,
+        access: &Access,
+        id: String,
+        size: u64,
+        kind: FileKind,
+    ) -> std::result::Result<(), files::Error> {
+        let hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        checked_file_session(
+            &hub,
+            &access.token,
+            &access.channel,
+            Some(kind.upload_direction()),
+        )?;
+        Ok(self.store.complete_file(id, size, kind).await?)
+    }
+}
+async fn cleanup_empty_channel(app: &App, hub: &mut Hub, channel: String) {
+    if hub
+        .sessions
+        .values()
+        .any(|s| s.member.read().unwrap().channel == channel)
+    {
+        return;
+    }
+    match app.store.cleanup_channels(Some(channel)).await {
+        Ok(deleted) => hub.rooms.retain(|room| !deleted.contains(&room.channel.id)),
+        Err(error) => tracing::error!(%error,"temporary channel cleanup failed"),
+    }
+}
+fn checked_file_session<'a>(
+    hub: &'a Hub,
+    token: &str,
+    channel: &str,
+    direction: Option<Direction>,
+) -> std::result::Result<&'a Arc<Session>, files::Error> {
+    let session = hub
+        .sessions
+        .values()
+        .find(|session| session.token == token && !session.cancel.is_cancelled())
+        .ok_or_else(files::unauthorized)?;
+    let own = session.member.read().unwrap();
+    let allowed = match direction {
+        Some(Direction::Upload) => session.can(Upload, &own.channel),
+        Some(Direction::Message) => session.can(Text, &own.channel),
+        Some(Direction::MessageRead) => session.can(ReadMessages, &own.channel),
+        Some(Direction::Download) => session.can(Download, &own.channel),
+        Some(Direction::Delete) => session.can(DeleteFiles, &own.channel),
+        Some(Direction::Rename) => session.can(RenameFiles, &own.channel),
+        None => session.can(ListFiles, &own.channel),
+    };
+    if own.channel != channel || !allowed {
+        return Err(files::denied());
+    }
+    Ok(session)
+}
+fn snapshot(hub: &Hub, viewer: &Session) -> Snapshot {
+    let access = viewer.access.read().unwrap().clone();
+    let own = viewer.member.read().unwrap().uid.clone();
+    Snapshot {
+        access: Some(access.clone().public()),
+        server: Some(ServerInfo {
+            icon: hub.server.icon.clone(),
+            name: hub.server.name.clone(),
+            welcome: hub.server.welcome.clone(),
+            max_members: hub.server.max_members,
+        }),
+        channels: hub
+            .rooms
+            .iter()
+            .filter(|r| access.can(ViewChannel, Some(&r.channel.id)))
+            .map(|r| r.channel.clone())
+            .collect(),
+        members: hub
+            .sessions
+            .values()
+            .filter(|s| !s.cancel.is_cancelled())
+            .filter(|s| {
+                let m = s.member.read().unwrap();
+                m.uid == own
+                    || (access.can(ViewChannel, Some(&m.channel))
+                        && access.can(Subscribe, Some(&m.channel)))
+            })
+            .map(|s| {
+                let mut member = s.member.read().unwrap().clone();
+                member.priority = s.priority.load(Ordering::Acquire);
+                member.input_muted = !s.send.load(Ordering::Acquire);
+                member.output_muted = !s.receive.load(Ordering::Acquire);
+                member
+            })
+            .collect(),
+    }
+}
+fn notify(hub: &Hub) {
+    for s in hub.sessions.values() {
+        s.emit(Event::Snapshot {
+            snapshot: snapshot(hub, s),
+        });
+    }
+}
+// Compare committed authorization, not group labels or newly created channels.
+// One activity per refresh keeps large group edits within the control queue bound.
+fn permission_notice(hub: &Hub, old: &AccessState, new: &AccessState) -> Option<String> {
+    let mut messages = Vec::new();
+    for source in new.sources.iter().filter(|s| s.id != "server-guests") {
+        if !old.sources.iter().any(|s| s.id == source.id) {
+            messages.push(format!("已赋予服务器组“{}”", source.name));
+        }
+    }
+    for source in old.sources.iter().filter(|s| s.id != "server-guests") {
+        if !new.sources.iter().any(|s| s.id == source.id) {
+            messages.push(format!("已收回服务器组“{}”", source.name));
+        }
+    }
+    for channel in &new.channels {
+        let Some(previous) = old.channels.iter().find(|c| c.channel == channel.channel) else {
+            continue;
+        };
+        if previous.group != channel.group
+            && (old.can(ViewChannel, Some(&channel.channel))
+                || new.can(ViewChannel, Some(&channel.channel)))
+        {
+            if let Some(room) = hub.rooms.iter().find(|r| r.channel.id == channel.channel) {
+                messages.push(format!(
+                    "频道“{}”的频道组已改为“{}”",
+                    room.channel.name, channel.group_name
+                ));
+            }
+        }
+    }
+    let changed = old.admin != new.admin
+        || old.server != new.server
+        || new.channels.iter().any(|c| {
+            old.channels.iter().any(|p| {
+                p.channel == c.channel
+                    && (p.capabilities != c.capabilities || p.assignable != c.assignable)
+            })
+        });
+    if messages.is_empty() {
+        return changed.then(|| "你的权限已更新".into());
+    }
+    // Group/default edits can affect every channel. Keep the targeted payload bounded.
+    let mut message = messages.into_iter().take(4).collect::<Vec<_>>().join("；");
+    if message.chars().count() > 512 {
+        message = message.chars().take(512).collect();
+    }
+    Some(message)
+}
+// Hub ownership serializes permission mutations with file admission and command execution.
+// The database remains authoritative; replacing each snapshot cancels only revoked scopes.
+async fn refresh_access(app: &App, hub: &Hub) -> Result<()> {
+    for target in hub.sessions.values() {
+        if target.cancel.is_cancelled() {
+            continue;
+        }
+        let own = target.member.read().unwrap().clone();
+        let access = app.store.access(own.uid.clone()).await?;
+        let p = access.permissions(&own.channel);
+        if !access.can(ViewChannel, Some(&own.channel))
+            || (hub
+                .rooms
+                .iter()
+                .any(|r| r.channel.id == own.channel && r.channel.kind == ChannelKind::Voice)
+                && !access.can(JoinVoice, Some(&own.channel)))
+        {
+            target.end("频道访问权限已撤销，已断开服务器");
+            target.stop_voice().await;
+            continue;
+        }
+        if target.speak.swap(p.speak, Ordering::AcqRel) && !p.speak {
+            target.send.store(false, Ordering::Release);
+            target.stop_voice().await;
+        }
+        {
+            let old = target.access.read().unwrap();
+            let mut scope = target.files.write().unwrap();
+            if own.permissions.text && !p.text {
+                scope.message.cancel();
+                scope.message = scope.channel.child_token();
+            }
+            if own.permissions.upload && !p.upload {
+                scope.upload.cancel();
+                scope.upload = scope.channel.child_token();
+            }
+            if own.permissions.download && !p.download {
+                scope.download.cancel();
+                scope.download = scope.channel.child_token();
+            }
+            if old.can(ReadMessages, Some(&own.channel))
+                && !access.can(ReadMessages, Some(&own.channel))
+            {
+                scope.message_read.cancel();
+                scope.message_read = scope.channel.child_token();
+            }
+        }
+        if !access.can(UsePriority, Some(&own.channel))
+            && target.priority.swap(false, Ordering::AcqRel)
+        {
+            emit_priority(hub, &own.uid, &own.channel, false).await;
+        }
+        {
+            let mut m = target.member.write().unwrap();
+            m.admin = access.admin;
+            m.permissions = p;
+        }
+        let previous = std::mem::replace(&mut *target.access.write().unwrap(), access.clone());
+        if let Some(message) = permission_notice(hub, &previous, &access) {
+            target.emit(Event::Notice { message });
+        }
+    }
+    // Push committed definitions only to current permission viewers. Request-less
+    // updates share the existing response shape; ordinary members get no config.
+    let viewers = hub
+        .sessions
+        .values()
+        .filter(|s| !s.cancel.is_cancelled() && s.access.read().unwrap().can(ViewPermissions, None))
+        .collect::<Vec<_>>();
+    if !viewers.is_empty() {
+        let config = app.store.permission_config(AdminActor::Local).await?;
+        for target in viewers {
+            target.emit(Event::Permissions {
+                request: String::new(),
+                config: crate::permissions::PermissionConfig {
+                    groups: config.groups.clone(),
+                    defaults: config.defaults.clone(),
+                    editable: target.access.read().unwrap().admin,
+                },
+            });
+        }
+    }
+    Ok(())
+}
+async fn publish_settings(app: &App, hub: &Hub) -> Result<()> {
+    let settings = ServerSettings {
+        config: hub.server.clone(),
+        limits: app.files.limits(),
+        password_required: app.store.password_hash().await?.is_some(),
+    };
+    for target in hub
+        .sessions
+        .values()
+        .filter(|s| !s.cancel.is_cancelled() && s.access.read().unwrap().admin)
+    {
+        target.emit(Event::ServerSettings {
+            request: String::new(),
+            settings: settings.clone(),
+        });
+    }
+    Ok(())
+}
+async fn publish_bans(app: &App, hub: &Hub) -> Result<()> {
+    let (uids, next) = app.store.bans(AdminActor::Local, String::new()).await?;
+    for target in hub
+        .sessions
+        .values()
+        .filter(|s| !s.cancel.is_cancelled() && s.access.read().unwrap().can(Unban, None))
+    {
+        target.emit(Event::Bans {
+            request: String::new(),
+            uids: uids.clone(),
+            next: next.clone(),
+        });
+    }
+    Ok(())
+}
+async fn emit_priority(hub: &Hub, uid: &str, channel: &str, enabled: bool) {
+    for target in hub
+        .sessions
+        .values()
+        .filter(|s| s.member.read().unwrap().channel == channel)
+    {
+        if let Some(run) = target.voice.lock().await.as_ref() {
+            target.emit(Event::Priority {
+                voice: run.id.clone(),
+                uid: uid.into(),
+                enabled,
+            });
+        }
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/api/ycall/health", get(health))
+        .route("/api/ycall/ws", get(upgrade))
+        .merge(files::routes(&app))
+        .layer(axum::middleware::map_response(security_headers))
+        .with_state(app)
+}
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("content-security-policy",axum::http::HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"));
+    response
+}
+async fn health(State(app): State<Arc<App>>) -> impl IntoResponse {
+    let healthy = app.media.healthy();
+    (
+        if healthy {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        axum::Json(
+            serde_json::json!({"protocol":VERSION,"service":"Ycall","status":if healthy {"ok"} else {"media-unavailable"}}),
+        ),
+    )
+}
+/// In-process diagnostics for embedding and isolated load tests; no network administration route.
+pub async fn diagnostics(app: &Arc<App>) -> serde_json::Value {
+    let sessions: Vec<_> = app.hub.lock().await.sessions.values().cloned().collect();
+    let mut voices = 0;
+    for session in &sessions {
+        if let Ok(active) = session.voice.try_lock() {
+            if active
+                .as_ref()
+                .is_some_and(|run| !run.cancel.is_cancelled())
+            {
+                voices += 1;
+            }
+        }
+    }
+    let samples = app.queue_samples.load(Ordering::Relaxed);
+    serde_json::json!({"members":sessions.len(),"voices":voices,"media":app.media.counters(),
+        "broadcast_lagged":app.dropped_media.load(Ordering::Relaxed),"broadcast_queue_samples":samples,
+        "broadcast_queue_mean_us":app.queue_micros.load(Ordering::Relaxed).checked_div(samples),
+        "broadcast_queue_max_us":if samples>0 {Some(app.queue_max_micros.load(Ordering::Relaxed))}else{None}})
+}
+
+async fn upgrade(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(origin) = headers.get("origin") {
+        if !origin
+            .to_str()
+            .ok()
+            .is_some_and(|s| app.config.origins.iter().any(|o| o == s))
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if !app.attempt(peer.ip()).await {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Ok(permit) = app.sockets.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(70000)
+        .max_frame_size(70000)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            if let Err(error) = socket_session(app, socket).await {
+                tracing::debug!(%error,"Ycall control connection ended");
+            }
+        })
+}
+async fn send(socket: &mut WebSocket, event: &Event) -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        socket.send(Message::Text(serde_json::to_string(event)?.into())),
+    )
+    .await??;
+    Ok(())
+}
+async fn receive_text(
+    socket: &mut (impl futures::Stream<Item = std::result::Result<Message, axum::Error>> + Unpin),
+) -> Result<Option<Utf8Bytes>> {
+    loop {
+        match socket.next().await.transpose()? {
+            Some(Message::Text(raw)) => return Ok(Some(raw)),
+            // Axum answers Ping automatically. Keep transport control frames out
+            // of the JSON protocol without restarting its authentication/idle timeout.
+            Some(Message::Ping(_) | Message::Pong(_)) => {}
+            Some(Message::Close(_)) | None => return Ok(None),
+            Some(Message::Binary(_)) => bail!("控制连接只支持 JSON 文本"),
+        }
+    }
+}
+async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let nonce = STANDARD.encode(bytes);
+    let default_channel = app.store.default_channel().await?;
+    send(
+        &mut socket,
+        &Event::Challenge {
+            version: VERSION,
+            server: app.server_id.clone(),
+            nonce: nonce.clone(),
+            password_required: app.store.password_hash().await?.is_some(),
+            channel_password_required: app
+                .store
+                .channel_password_hash(default_channel.clone())
+                .await?
+                .is_some(),
+        },
+    )
+    .await?;
+    let result = async {
+        let raw = receive_text(&mut socket).await?.context("缺少身份认证")?;
+        let Command::Auth {
+            version,
+            audience,
+            public_key,
+            signature,
+            nickname,
+            password,
+            channel_password,
+        } = serde_json::from_str(&raw)?
+        else {
+            bail!("请先验证身份");
+        };
+        if version != VERSION {
+            bail!("客户端协议版本不兼容");
+        }
+        // Bind proof to the address chosen by the client, never to an address
+        // supplied by a challenge from another server.
+        if !app.config.server_origins.contains(&audience) {
+            bail!("身份认证地址未配置，请联系部署者检查 YCALL_SERVER_ORIGINS");
+        }
+        let nickname = nickname.trim().to_owned();
+        if nickname.is_empty()
+            || nickname.chars().count() > 64
+            || nickname.chars().any(char::is_control)
+        {
+            bail!("昵称需 1–64 个可显示字符");
+        }
+        let _permit = app
+            .auth
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("身份验证繁忙，请重新连接"))?;
+        identity::verify(&public_key, &signature, &app.server_id, &nonce, &audience)?;
+        let (identity, server_hash) = app
+            .store
+            .authenticate_verified(public_key, password)
+            .await?;
+        drop(_permit);
+        let hash = check_channel_password(&app, &default_channel, channel_password).await?;
+        admit(
+            &app,
+            nickname,
+            identity.uid,
+            &default_channel,
+            hash,
+            server_hash,
+        )
+        .await
+    };
+    let (session, mut outgoing) = match tokio::time::timeout(Duration::from_secs(15), result).await
+    {
+        Ok(Ok(value)) => value,
+        other => {
+            let message = match other {
+                Ok(Err(e)) => e.to_string(),
+                _ => "身份验证超时".into(),
+            };
+            let _ = send(&mut socket, &Event::End { message }).await;
+            return Ok(());
+        }
+    };
+    let uid = session.member.read().unwrap().uid.clone();
+    let (mut sink, mut stream) = socket.split();
+    let writer_cancel = session.cancel.clone();
+    let end_reason = session.reason.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {biased; _=writer_cancel.cancelled()=>break,event=outgoing.recv()=>{
+                let Some(event)=event else{break;};let Ok(raw)=serde_json::to_string(&event) else{break;};
+                if !matches!(tokio::time::timeout(Duration::from_secs(5),sink.send(Message::Text(raw.into()))).await,Ok(Ok(()))){break;}
+            }}
+        }
+        writer_cancel.cancel();
+        let end = Event::End {
+            message: end_reason.read().unwrap().clone(),
+        };
+        if let Ok(raw) = serde_json::to_string(&end) {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Text(raw.into())))
+                    .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+    });
+    let (commands, mut queue) = mpsc::channel::<PendingCommand>(8);
+    let owner = session.clone();
+    let server = app.clone();
+    let worker = tokio::spawn(async move {
+        loop {
+            let pending = tokio::select! {biased;_=owner.cancel.cancelled()=>break,command=queue.recv()=>{let Some(command)=command else{break;};command}};
+            let request = pending.command.request().to_owned();
+            let management = matches!(
+                &pending.command,
+                Command::Manage { .. } | Command::Bans { .. } | Command::ServerSettings { .. }
+            );
+            let result = handle(&server, &owner, pending).await;
+            owner.emit(Event::Result {
+                request,
+                ok: result.is_ok(),
+                message: result
+                    .err()
+                    .map(|error| {
+                        if management
+                            && error.downcast_ref::<Rejected>().is_none()
+                            && error.downcast_ref::<Busy>().is_none()
+                        {
+                            tracing::error!(error = %error, "communication management failed");
+                            "服务端管理操作失败，请查看服务端日志".into()
+                        } else {
+                            error.to_string()
+                        }
+                    })
+                    .unwrap_or_default(),
+            });
+        }
+    });
+    let mut voice_cancel = session.cancel.child_token();
+    let mut budget = app.hub.lock().await.server.flood.commands_per_second;
+    let mut window = Instant::now();
+    loop {
+        let message = tokio::select! {_=session.cancel.cancelled()=>break,message=tokio::time::timeout(Duration::from_secs(45),receive_text(&mut stream))=>message};
+        let Ok(Ok(Some(raw))) = message else {
+            break;
+        };
+        if window.elapsed() >= Duration::from_secs(1) {
+            budget = app.hub.lock().await.server.flood.commands_per_second;
+            window = Instant::now();
+        }
+        if budget == 0 {
+            session.end("控制请求过于频繁，连接已结束");
+            break;
+        }
+        budget -= 1;
+        match serde_json::from_str::<Command>(&raw) {
+            Ok(command) => {
+                if command.request().is_empty() || command.request().len() > 64 {
+                    session.end("请求标识无效");
+                    break;
+                }
+                let stopping = matches!(command, Command::VoiceStop { .. });
+                if commands
+                    .try_send(PendingCommand {
+                        command,
+                        voice_cancel: voice_cancel.clone(),
+                    })
+                    .is_err()
+                {
+                    session.end("客户端请求队列已满，连接已结束");
+                    break;
+                }
+                if stopping {
+                    // Interrupt earlier media waits without bypassing ordered command cleanup.
+                    // Later starts belong to a new token and cannot revive cancelled work.
+                    voice_cancel.cancel();
+                    voice_cancel = session.cancel.child_token();
+                }
+            }
+            Err(_) => {
+                session.end("无效的客户端请求");
+                break;
+            }
+        }
+    }
+    session.cancel.cancel();
+    drop(commands);
+    // Finish any already-authorized storage mutation before removing its runtime state.
+    let _ = worker.await;
+    session.stop_voice().await;
+    {
+        let mut hub = app.hub.lock().await;
+        hub.sessions.remove(&uid);
+        let channel = session.member.read().unwrap().channel.clone();
+        cleanup_empty_channel(&app, &mut hub, channel).await;
+        notify(&hub);
+    }
+    let _ = writer.await;
+    Ok(())
+}
+async fn check_channel_password(
+    app: &App,
+    channel: &str,
+    password: String,
+) -> Result<Option<String>> {
+    let hash = app.store.channel_password_hash(channel.to_owned()).await?;
+    if let Some(hash) = &hash {
+        let _permit = app
+            .auth
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("身份验证繁忙，请稍后重新加入"))?;
+        crate::store::verify_channel_password(hash.clone(), password).await?;
+    }
+    Ok(hash)
+}
+
+async fn admit(
+    app: &App,
+    nickname: String,
+    uid: String,
+    channel: &str,
+    channel_hash: Option<String>,
+    server_hash: Option<String>,
+) -> Result<(Arc<Session>, mpsc::Receiver<Event>)> {
+    let mut hub = app.hub.lock().await;
+    if hub.sessions.len() >= hub.server.max_members as usize {
+        bail!("服务器人数已达上限（{} 人）", hub.server.max_members);
+    }
+    if hub.sessions.contains_key(&uid) {
+        bail!("此身份已在另一客户端连接，请先断开原连接");
+    }
+    // Grants/bans use this lock too. Credentials were checked before acquiring it,
+    // so only mutable identity state is refreshed here, without repeating Argon2.
+    let identity = app.store.identity(uid.clone()).await?;
+    if app.shutdown.is_cancelled() {
+        bail!("服务端正在关闭");
+    }
+    if identity.banned {
+        bail!("此身份已被服务器封禁");
+    }
+    if app.store.password_hash().await? != server_hash {
+        bail!("服务器密码已更改，请重新连接");
+    }
+    if app.store.default_channel().await? != channel
+        || app.store.channel_password_hash(channel.into()).await? != channel_hash
+    {
+        bail!("频道配置已改变，请重新连接");
+    }
+    let access = app.store.access(uid.clone()).await?;
+    let room = hub
+        .rooms
+        .iter()
+        .find(|r| r.channel.id == channel)
+        .context(Rejected("频道不存在"))?;
+    if !access.can(ViewChannel, Some(channel))
+        || (room.channel.kind == ChannelKind::Voice && !access.can(JoinVoice, Some(channel)))
+    {
+        bail!(Rejected("没有进入默认频道的权限"));
+    }
+    let permissions = access.permissions(channel);
+    let privilege_available = app.store.privilege_available().await?;
+    let slot = (0..TRACKS as u16)
+        .find(|slot| {
+            hub.sessions
+                .values()
+                .all(|s| s.member.read().unwrap().slot != *slot)
+        })
+        .context("成员容量已满")?;
+    let (out, rx) = mpsc::channel(128);
+    let cancel = app.shutdown.child_token();
+    let session = Arc::new(Session {
+        token: uuid::Uuid::new_v4().to_string(),
+        files: RwLock::new(FileScope::new(&cancel)),
+        access: RwLock::new(access),
+        priority: Arc::new(AtomicBool::new(false)),
+        member: RwLock::new(Member {
+            priority: false,
+            uid: uid.clone(),
+            nickname,
+            channel: channel.into(),
+            slot,
+            admin: identity.admin,
+            permissions: permissions.clone(),
+            input_muted: true,
+            output_muted: false,
+        }),
+        out,
+        cancel,
+        reason: Arc::new(RwLock::new("服务器连接已结束".into())),
+        send: AtomicBool::new(false),
+        receive: AtomicBool::new(true),
+        speak: AtomicBool::new(permissions.speak),
+        transmission: Arc::new(AtomicU64::new(0)),
+        muted: RwLock::new(HashSet::new()),
+        voice: Mutex::new(None),
+    });
+    hub.sessions.insert(uid.clone(), session.clone());
+    session.emit(Event::Welcome {
+        privilege_available,
+        uid,
+        server: app.server_id.clone(),
+        session: session.token.clone(),
+        tracks: TRACKS as u16,
+        snapshot: snapshot(&hub, &session),
+    });
+    notify(&hub);
+    Ok((session, rx))
+}
+
+async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand) -> Result<()> {
+    if session.cancel.is_cancelled() {
+        bail!("连接已结束");
+    }
+    match pending.command {
+        Command::Permissions { request } => {
+            let actor = AdminActor::Identity(session.member.read().unwrap().uid.clone());
+            session.emit(Event::Permissions {
+                request,
+                config: app.store.permission_config(actor).await?,
+            });
+        }
+        Command::GroupMember {
+            request,
+            uid,
+            channel,
+        } => {
+            let actor = AdminActor::Identity(session.member.read().unwrap().uid.clone());
+            session.emit(Event::GroupMember {
+                request,
+                member: app.store.group_member(actor, uid, channel).await?,
+            });
+        }
+        Command::Ping { .. } => {}
+        Command::Manage { command, .. } => {
+            let actor = AdminActor::Identity(session.member.read().unwrap().uid.clone());
+            manage_as(app, command, actor).await?;
+        }
+        Command::Bans { request, after } => {
+            let actor = AdminActor::Identity(session.member.read().unwrap().uid.clone());
+            let (uids, next) = app.store.bans(actor, after).await?;
+            session.emit(Event::Bans {
+                request,
+                uids,
+                next,
+            });
+        }
+        Command::ServerSettings { request } => {
+            let actor = AdminActor::Identity(session.member.read().unwrap().uid.clone());
+            let hub = app.hub.lock().await;
+            app.store.require_admin(actor).await?;
+            let settings = ServerSettings {
+                config: hub.server.clone(),
+                limits: app.files.limits(),
+                password_required: app.store.password_hash().await?.is_some(),
+            };
+            session.emit(Event::ServerSettings { request, settings });
+        }
+        Command::ClaimPrivilege { code, .. } => {
+            let hub = app.hub.lock().await;
+            if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                bail!("连接已结束");
+            }
+            let uid = session.member.read().unwrap().uid.clone();
+            app.store.claim_privilege(uid, code).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        Command::Join {
+            channel, password, ..
+        } => {
+            if session.member.read().unwrap().channel == channel {
+                return Ok(());
+            }
+            let hash = check_channel_password(app, &channel, password).await?;
+            let mut hub = app.hub.lock().await;
+            if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                bail!("连接已结束");
+            }
+            if app.store.channel_password_hash(channel.clone()).await? != hash {
+                bail!("频道配置已改变，请重新加入");
+            }
+            check_join(&hub, session, &channel)?;
+            session.stop_voice().await;
+            session.priority.store(false, Ordering::Release);
+            {
+                let mut scope = session.files.write().unwrap();
+                scope.channel.cancel();
+                *scope = FileScope::new(&session.cancel);
+            }
+            let previous = std::mem::replace(&mut session.member.write().unwrap().channel, channel);
+            cleanup_empty_channel(app, &mut hub, previous).await;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        Command::Text { text, scope, .. } => {
+            let hub = app.hub.lock().await;
+            let own = session.member.read().unwrap().clone();
+            if text.trim().is_empty() || text.len() > 4000 {
+                bail!("消息需 1–4000 字节");
+            }
+            match scope {
+                crate::protocol::TextScope::Server => {
+                    // Server broadcasts require a Server-scoped grant. A channel
+                    // administrator cannot gain this through channel membership.
+                    if !session.access.read().unwrap().can(ServerText, None) {
+                        bail!("没有发送服务器消息的权限");
+                    }
+                    for target in hub.sessions.values().filter(|s| !s.cancel.is_cancelled()) {
+                        target.emit(Event::ServerText {
+                            uid: own.uid.clone(),
+                            nickname: own.nickname.clone(),
+                            text: text.clone(),
+                        });
+                    }
+                }
+                crate::protocol::TextScope::Channel => {
+                    if !own.permissions.text {
+                        bail!("没有发送频道消息的权限");
+                    }
+                    for target in hub.sessions.values().filter(|s| {
+                        !s.cancel.is_cancelled()
+                            && s.member.read().unwrap().channel == own.channel
+                            && s.can(ReadMessages, &own.channel)
+                    }) {
+                        target.emit(Event::Text {
+                            uid: own.uid.clone(),
+                            nickname: own.nickname.clone(),
+                            channel: own.channel.clone(),
+                            text: text.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Command::Voice { request } => {
+            native::start(app, session, request, pending.voice_cancel).await?;
+        }
+        Command::Attachment { file, text, .. } => {
+            // Validate before publishing: caption and file form one channel event.
+            if text.len() > 4000 {
+                bail!("消息长度不能超过 4000 字节");
+            }
+            let hub = app.hub.lock().await;
+            let own = session.member.read().unwrap().clone();
+            if !own.permissions.text {
+                bail!("没有发送消息的权限，请管理员授权");
+            }
+            let file = app
+                .store
+                .publish_attachment(own.channel.clone(), own.uid.clone(), file)
+                .await?
+                .context("附件不存在、尚未上传完成或不属于你")?;
+            let event = Event::Attachment {
+                uid: own.uid,
+                nickname: own.nickname,
+                channel: own.channel.clone(),
+                file,
+                text,
+            };
+            for target in hub.sessions.values().filter(|s| {
+                s.member.read().unwrap().channel == own.channel && s.can(ReadMessages, &own.channel)
+            }) {
+                target.emit(event.clone());
+            }
+        }
+        Command::VoiceStop { .. } => {
+            session.stop_voice().await;
+        }
+        Command::Controls { send, receive, .. } => {
+            let hub = app.hub.lock().await;
+            if send || receive {
+                require_voice_channel(&hub, &session.member.read().unwrap().channel)?;
+            }
+            if send && !session.speak.load(Ordering::Acquire) {
+                bail!("没有发言权限");
+            }
+            let sending = session.send.swap(send, Ordering::AcqRel);
+            if sending != send {
+                session.transmission.fetch_add(1, Ordering::AcqRel);
+            }
+            let receiving = session.receive.swap(receive, Ordering::AcqRel);
+            if sending != send || receiving != receive {
+                notify(&hub);
+            }
+        }
+        Command::PersonalMute { uids, .. } => {
+            if uids.len() > TRACKS || uids.iter().any(|u| u.len() != 43) {
+                bail!("个人静音列表无效");
+            }
+            *session.muted.write().unwrap() = uids.into_iter().collect();
+        }
+        Command::Auth { .. } => bail!("此连接已完成身份认证"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn manage(app: &Arc<App>, command: ManagementCommand) -> Result<()> {
+    manage_as(app, command, AdminActor::Local).await
+}
+async fn manage_as(app: &Arc<App>, command: ManagementCommand, actor: AdminActor) -> Result<()> {
+    let _permit = app
+        .management
+        .0
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Rejected("管理操作繁忙"))?;
+    let result = apply_management(app, command, actor).await;
+    result.map_err(|error| {
+        if error.downcast_ref::<Rejected>().is_some() || error.downcast_ref::<Busy>().is_some() {
+            error
+        } else {
+            tracing::error!(error = %error, "communication management failed");
+            anyhow::anyhow!(Rejected("服务端管理操作失败，请查看服务端日志"))
+        }
+    })
+}
+async fn apply_management(
+    app: &Arc<App>,
+    command: ManagementCommand,
+    actor: AdminActor,
+) -> Result<()> {
+    if app.shutdown.is_cancelled() {
+        bail!("服务端正在关闭");
+    }
+    match command {
+        ManagementCommand::SaveGroup { config } => {
+            let hub = app.hub.lock().await;
+            app.store.save_group(actor, config).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::RenameGroup { id, name } => {
+            let hub = app.hub.lock().await;
+            app.store.rename_group(actor, id, name).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::DeleteGroup { id } => {
+            let hub = app.hub.lock().await;
+            app.store.delete_group(actor, id).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::GroupDefaults { defaults } => {
+            let hub = app.hub.lock().await;
+            app.store.save_group_defaults(actor, defaults).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::ServerGroups { uid, groups } => {
+            let hub = app.hub.lock().await;
+            app.store.assign_server_groups(actor, uid, groups).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::ChannelGroup {
+            uid,
+            channel,
+            group,
+        } => {
+            let hub = app.hub.lock().await;
+            app.store
+                .assign_channel_group(actor, uid, channel, group)
+                .await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::Administrator { uid, enabled } => {
+            let hub = app.hub.lock().await;
+            app.store.appoint_admin(actor, uid, enabled).await?;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::RemoveMember {
+            uid,
+            channel,
+            password,
+        } => {
+            remove_member(app, actor, uid, channel, password).await?;
+        }
+        ManagementCommand::Priority {
+            uid,
+            channel,
+            enabled,
+        } => {
+            let hub = app.hub.lock().await;
+            app.store
+                .check_priority(actor, uid.clone(), channel.clone(), enabled)
+                .await?;
+            let target = hub.sessions.get(&uid).context(Rejected("成员已离线"))?;
+            if target.member.read().unwrap().channel != channel {
+                bail!(Rejected("成员已离开目标频道"));
+            }
+            require_voice_channel(&hub, &channel)?;
+            target.priority.store(enabled, Ordering::Release);
+            emit_priority(&hub, &uid, &channel, enabled).await;
+            notify(&hub);
+        }
+        ManagementCommand::ServerInfo { name, welcome } => {
+            let mut hub = app.hub.lock().await;
+            hub.server = app.store.patch_server_info(actor, name, welcome).await?;
+            publish_settings(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::ConfigureChannel { config } => {
+            if matches!(config.password, ChannelPasswordChange::Set { .. }) {
+                app.store
+                    .authorize(
+                        actor.clone(),
+                        if config.id.is_some() {
+                            EditPassword
+                        } else if config.lifetime == crate::protocol::ChannelLifetime::Temporary {
+                            CreateTemporary
+                        } else {
+                            CreatePermanent
+                        },
+                        config.id.clone(),
+                    )
+                    .await?;
+            }
+            let hash = match &config.password {
+                ChannelPasswordChange::Keep => None,
+                ChannelPasswordChange::Clear => Some(None),
+                ChannelPasswordChange::Set { value } => {
+                    Some(crate::store::hash_channel_password(Some(value.clone())).await?)
+                }
+            };
+            let mut hub = app.hub.lock().await;
+            let changed = config.id.clone();
+            let previous_ids: HashSet<_> = hub.rooms.iter().map(|r| r.channel.id.clone()).collect();
+            app.store.configure_channel(actor, config, hash).await?;
+            let channels = app.store.channels().await?;
+            let mut rooms = Vec::with_capacity(channels.len());
+            for channel in channels {
+                let media = hub
+                    .rooms
+                    .iter()
+                    .find(|r| r.channel.id == channel.id)
+                    .map(|r| r.media.clone())
+                    .unwrap_or_else(|| broadcast::channel(16).0);
+                rooms.push(Room { channel, media });
+            }
+            hub.rooms = rooms;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+            let affected = hub.rooms.iter().find(|r| {
+                changed.as_ref().map_or_else(
+                    || !previous_ids.contains(&r.channel.id),
+                    |id| r.channel.id == *id,
+                )
+            });
+            if let Some(room) = affected {
+                let message = format!(
+                    "频道“{}”{}",
+                    room.channel.name,
+                    if changed.is_some() {
+                        "的设置已更新"
+                    } else {
+                        "已创建"
+                    }
+                );
+                for target in hub
+                    .sessions
+                    .values()
+                    .filter(|s| !s.cancel.is_cancelled() && s.can(ViewChannel, &room.channel.id))
+                {
+                    target.emit(Event::Notice {
+                        message: message.clone(),
+                    });
+                }
+            }
+        }
+        ManagementCommand::ServerSettings {
+            config,
+            limits,
+            password,
+        } => {
+            let password = app
+                .store
+                .prepare_server_password(actor.clone(), password)
+                .await?;
+            let mut hub = app.hub.lock().await;
+            app.store
+                .save_server_settings(actor, config.clone(), limits.clone(), password)
+                .await?;
+            hub.server = config;
+            app.files.configure(limits);
+            publish_settings(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::FileLimits { limits } => {
+            let hub = app.hub.lock().await;
+            app.store.set_file_limits_as(actor, limits.clone()).await?;
+            app.files.configure(limits);
+            publish_settings(app, &hub).await?;
+        }
+        ManagementCommand::Channel { id, name, kind } => {
+            let mut hub = app.hub.lock().await;
+            app.store.channel(actor, id, name, kind).await?;
+            let channels = app.store.channels().await?;
+            for channel in channels {
+                if let Some(room) = hub.rooms.iter_mut().find(|r| r.channel.id == channel.id) {
+                    room.channel = channel;
+                } else {
+                    hub.rooms.push(Room {
+                        channel,
+                        media: broadcast::channel(16).0,
+                    });
+                }
+            }
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
+        ManagementCommand::ChannelPassword { id, password } => {
+            app.store
+                .authorize(actor.clone(), EditPassword, Some(id.clone()))
+                .await?;
+            let hash = crate::store::hash_channel_password(password).await?;
+            let mut hub = app.hub.lock().await;
+            let required = hash.is_some();
+            app.store
+                .set_channel_password_hash(actor, id.clone(), hash)
+                .await?;
+            let room = hub
+                .rooms
+                .iter_mut()
+                .find(|r| r.channel.id == id)
+                .context("频道状态不一致")?;
+            room.channel.password_required = required;
+            notify(&hub);
+        }
+        ManagementCommand::DeleteChannel { id, .. } => {
+            // Serialize admission and deletion. Validate every fallback before committing:
+            // a failed deletion must neither remove the room nor move any occupant.
+            let mut hub = app.hub.lock().await;
+            let destination = app.store.default_channel().await?;
+            let targets: Vec<_> = hub
+                .sessions
+                .values()
+                .filter(|s| !s.cancel.is_cancelled() && s.member.read().unwrap().channel == id)
+                .cloned()
+                .collect();
+            for target in &targets {
+                check_join(&hub, target, &destination)?;
+            }
+            let channel_name = hub
+                .rooms
+                .iter()
+                .find(|r| r.channel.id == id)
+                .map(|r| r.channel.name.clone())
+                .unwrap_or_else(|| id.clone());
+            let observers: Vec<_> = hub
+                .sessions
+                .values()
+                .filter(|s| {
+                    !s.cancel.is_cancelled()
+                        && s.member.read().unwrap().channel != id
+                        && s.can(ViewChannel, &id)
+                })
+                .cloned()
+                .collect();
+            // Administrative returns retain the authenticated Server session. The
+            // default password is for admission; destination permissions still apply.
+            app.store
+                .delete_channel(
+                    actor,
+                    id.clone(),
+                    targets
+                        .iter()
+                        .map(|s| s.member.read().unwrap().uid.clone())
+                        .collect(),
+                )
+                .await?;
+            for target in &targets {
+                target.stop_voice().await;
+                {
+                    let mut scope = target.files.write().unwrap();
+                    scope.channel.cancel();
+                    *scope = FileScope::new(&target.cancel);
+                }
+                target.member.write().unwrap().channel = destination.clone();
+                target.priority.store(false, Ordering::Release);
+            }
+            hub.rooms.retain(|r| r.channel.id != id);
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+            for observer in observers {
+                observer.emit(Event::Notice {
+                    message: format!("频道“{channel_name}”已删除"),
+                });
+            }
+            for target in targets {
+                target.emit(Event::Notice {
+                    message: "所在频道已删除，已返回默认频道".into(),
+                });
+            }
+        }
+        ManagementCommand::Kick { uid, ban, .. } => {
+            let hub = app.hub.lock().await;
+            let target = hub.sessions.get(&uid).context(Rejected("成员已离线"))?;
+            if ban {
+                app.store.ban(actor, uid, true).await?;
+            } else {
+                app.store.kick(actor, uid).await?;
+            }
+            target.end(if ban {
+                "此身份已被管理员封禁"
+            } else {
+                "你已被管理员踢出服务器"
+            });
+            target.stop_voice().await;
+            if ban {
+                publish_bans(app, &hub).await?;
+            }
+        }
+        ManagementCommand::Unban { uid, .. } => {
+            let hub = app.hub.lock().await;
+            app.store.ban(actor, uid, false).await?;
+            publish_bans(app, &hub).await?;
+        }
+    }
+    Ok(())
+}
+fn check_join(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
+    let room = hub
+        .rooms
+        .iter()
+        .find(|r| r.channel.id == channel)
+        .context(Rejected("频道不存在"))?;
+    if !session.can(ViewChannel, channel)
+        || (room.channel.kind == ChannelKind::Voice && !session.can(JoinVoice, channel))
+    {
+        bail!(Rejected("没有进入频道的权限"));
+    }
+    Ok(())
+}
+async fn remove_member(
+    app: &App,
+    actor: AdminActor,
+    uid: String,
+    source: String,
+    password: String,
+) -> Result<()> {
+    let destination = app.store.default_channel().await?;
+    let hash = check_channel_password(app, &destination, password).await?;
+    let mut hub = app.hub.lock().await;
+    let target = hub
+        .sessions
+        .get(&uid)
+        .context(Rejected("成员已离线"))?
+        .clone();
+    let previous = target.member.read().unwrap().channel.clone();
+    if previous == destination {
+        bail!(Rejected("成员已在目标频道"));
+    }
+    if source != previous {
+        bail!(Rejected("成员已离开目标频道"));
+    }
+    require_voice_channel(&hub, &previous)?;
+    if app.store.default_channel().await? != destination {
+        bail!(Rejected("默认频道已改变"));
+    }
+    app.store
+        .check_remove_member(actor, uid, &previous, &destination)
+        .await?;
+    check_join(&hub, &target, &destination)?;
+    if app.store.channel_password_hash(destination.clone()).await? != hash {
+        bail!(Rejected("频道密码已改变"));
+    }
+    target.stop_voice().await;
+    {
+        let mut scope = target.files.write().unwrap();
+        scope.channel.cancel();
+        *scope = FileScope::new(&target.cancel);
+    }
+    target.member.write().unwrap().channel = destination;
+    target.priority.store(false, Ordering::Release);
+    cleanup_empty_channel(app, &mut hub, previous).await;
+    refresh_access(app, &hub).await?;
+    notify(&hub);
+    target.emit(Event::Notice {
+        message: "你已被踢出频道，已返回默认频道".into(),
+    });
+    Ok(())
+}
+fn require_voice_channel(hub: &Hub, channel: &str) -> Result<()> {
+    let room = hub
+        .rooms
+        .iter()
+        .find(|r| r.channel.id == channel)
+        .context("频道不存在")?;
+    if room.channel.kind != ChannelKind::Voice {
+        bail!(Rejected("文字频道不支持语音"));
+    }
+    Ok(())
+}
+fn voice_context_valid(session: &Session, channel: &str, generation: u64) -> bool {
+    !session.cancel.is_cancelled()
+        && session.member.read().unwrap().channel == channel
+        && session.transmission.load(Ordering::Acquire) == generation
+        && session.can(ViewChannel, channel)
+        && session.can(JoinVoice, channel)
+}
+
+// Both media transports consume the same authoritative channel frames. Check
+// generation at egress as well as ingress so mute/revoke cannot leak queued audio.
+fn accepts_frame(session: &Session, frame: &Frame) -> bool {
+    !frame.source.is_cancelled()
+        && frame.transmission.load(Ordering::Acquire) == frame.epoch
+        && frame.at.elapsed() <= MAX_PACKET_AGE
+        && frame.uid != session.member.read().unwrap().uid
+        && session.receive.load(Ordering::Acquire)
+        && !session.muted.read().unwrap().contains(&frame.uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Permissions;
+    use crate::test_permissions::TestPermissions;
+    async fn admission_fixture() -> (tempfile::TempDir, Arc<App>, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("admission.sqlite3");
+        let store = Store::open(&path).unwrap();
+
+        let private = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let public = STANDARD.encode(private.verifying_key().to_encoded_point(false).as_bytes());
+        store
+            .authenticate(public.clone(), String::new())
+            .await
+            .unwrap();
+        let config = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            database: path,
+
+            origins: vec!["http://localhost:3040".into()],
+            server_origins: vec!["http://localhost:3040".into()],
+            media_bind: "127.0.0.1".parse().unwrap(),
+            media_public: None,
+            media_port: 0,
+        };
+        (temp, App::new(config, store).await.unwrap(), public)
+    }
+
+    #[tokio::test]
+    async fn drain_reports_timeout_and_still_closes_media() {
+        let (_temp, app, _) = admission_fixture().await;
+        // Hold one real operation slot: no mutation or arbitrary delay is needed
+        // to keep the existing shutdown completion condition pending.
+        let operation = app.management.0.clone().try_acquire_owned().unwrap();
+        let address = app.media.address();
+        let error = app
+            .drain()
+            .await
+            .expect_err("drain silently reported completion with an unfinished operation");
+        assert!(error
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some());
+        assert!(app.shutdown.is_cancelled());
+        assert!(!app.media.healthy());
+        assert!(!app.management.idle());
+        drop(operation);
+        app.drain().await.unwrap();
+        drop(app);
+        tokio::net::UdpSocket::bind(address)
+            .await
+            .expect("timed-out drain retained the media socket after its owner was released");
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_database_work_after_its_request_owner_is_gone() {
+        let (_temp, app, _) = admission_fixture().await;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let store = app.store.clone();
+        let caller = tokio::spawn(async move {
+            store
+                .call(move |_| {
+                    let _ = entered.send(());
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        ready.await.unwrap();
+        caller.abort();
+        let mut draining = Box::pin(app.drain());
+        assert!(futures::poll!(draining.as_mut()).is_pending());
+        let retained_media_until_sql_finishes = app.media.healthy();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), draining)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            retained_media_until_sql_finishes,
+            "drain finished before detached SQL work"
+        );
+        assert!(app.store.idle());
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_a_server_password_changed_after_verification() {
+        let (_temp, app, public) = admission_fixture().await;
+        let (identity, verified) = app
+            .store
+            .authenticate_verified(public, String::new())
+            .await
+            .unwrap();
+        let config = app.store.server_config().await.unwrap();
+        manage(
+            &app,
+            ManagementCommand::ServerSettings {
+                config,
+                limits: app.files.limits(),
+                password: Some("NewServer123".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let result = admit(
+            &app,
+            "pending".into(),
+            identity.uid,
+            "lobby",
+            None,
+            verified,
+        )
+        .await;
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("服务器密码已更改"));
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_a_channel_password_changed_after_verification() {
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        let hash = check_channel_password(&app, "lobby", String::new())
+            .await
+            .unwrap();
+        manage(
+            &app,
+            ManagementCommand::ChannelPassword {
+                id: "lobby".into(),
+                password: Some("new-secret".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            admit(&app, "pending".into(), identity.uid, "lobby", hash, None)
+                .await
+                .is_err()
+        );
+        assert!(app.hub.lock().await.sessions.is_empty());
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_a_default_channel_changed_after_challenge() {
+        use crate::protocol::{ChannelLifetime, ChannelUpdate};
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        manage(
+            &app,
+            ManagementCommand::ConfigureChannel {
+                config: ChannelUpdate {
+                    audio_bitrate: None,
+                    description: None,
+                    id: None,
+                    name: "new default".into(),
+                    kind: ChannelKind::Text,
+                    lifetime: ChannelLifetime::Permanent,
+                    after: None,
+                    password: ChannelPasswordChange::Keep,
+                    make_default: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            admit(&app, "pending".into(), identity.uid, "lobby", None, None)
+                .await
+                .is_err()
+        );
+        assert!(app.hub.lock().await.sessions.is_empty());
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_uses_permissions_changed_after_authentication() {
+        let (_temp, app, public) = admission_fixture().await;
+        let authenticated = app
+            .store
+            .authenticate(public.clone(), String::new())
+            .await
+            .unwrap();
+        let uid = authenticated.uid.clone();
+        let (old, _old_events) = admit(&app, "old".into(), authenticated.uid, "lobby", None, None)
+            .await
+            .unwrap();
+        let pending = app.store.authenticate(public, String::new()).await.unwrap();
+        // Assign an explicit empty group instead of the Guest fallback; direct
+        // false values cannot deny capabilities granted by an effective group.
+        manage(
+            &app,
+            ManagementCommand::ServerGroups {
+                uid: uid.clone(),
+                groups: vec!["server-members".into()],
+            },
+        )
+        .await
+        .unwrap();
+        manage(
+            &app,
+            ManagementCommand::ChannelGroup {
+                uid: uid.clone(),
+                channel: "lobby".into(),
+                group: Some("channel-members".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let permissions = Permissions {
+            speak: false,
+            text: true,
+            ..Permissions::default()
+        };
+        app.store
+            .set_group_rights(AdminActor::Local, uid.clone(), permissions.clone())
+            .await
+            .unwrap();
+        old.cancel.cancel();
+        app.hub.lock().await.sessions.remove(&uid);
+        let (current, mut events) =
+            admit(&app, "reconnected".into(), pending.uid, "lobby", None, None)
+                .await
+                .unwrap();
+        assert_eq!(current.member.read().unwrap().permissions, permissions);
+        assert!(!current.speak.load(Ordering::Acquire));
+        let Some(Event::Welcome { snapshot, .. }) = events.recv().await else {
+            panic!("missing welcome")
+        };
+        assert_eq!(snapshot.members[0].permissions, permissions);
+        assert!(handle(
+            &app,
+            &current,
+            PendingCommand {
+                command: Command::Controls {
+                    request: "denied".into(),
+                    send: true,
+                    receive: true
+                },
+                voice_cancel: current.cancel.child_token(),
+            }
+        )
+        .await
+        .is_err());
+        current.cancel.cancel();
+        app.hub.lock().await.sessions.remove(&uid);
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_a_ban_committed_after_authentication() {
+        let (_temp, app, public) = admission_fixture().await;
+        let authenticated = app
+            .store
+            .authenticate(public.clone(), String::new())
+            .await
+            .unwrap();
+        let uid = authenticated.uid.clone();
+        let (old, _events) = admit(&app, "old".into(), authenticated.uid, "lobby", None, None)
+            .await
+            .unwrap();
+        let pending = app.store.authenticate(public, String::new()).await.unwrap();
+        manage(
+            &app,
+            ManagementCommand::Kick {
+                uid: uid.clone(),
+                ban: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(old.cancel.is_cancelled());
+        app.hub.lock().await.sessions.remove(&uid);
+        assert!(
+            admit(&app, "reconnected".into(), pending.uid, "lobby", None, None)
+                .await
+                .is_err(),
+            "a stale authentication snapshot bypassed the ban"
+        );
+        assert!(app.hub.lock().await.sessions.is_empty());
+        assert!(app.store.identity(uid).await.unwrap().banned);
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_authentication_completed_before_shutdown() {
+        let (_temp, app, public) = admission_fixture().await;
+        let pending = app.store.authenticate(public, String::new()).await.unwrap();
+        app.drain().await.unwrap();
+        assert!(
+            admit(&app, "too late".into(), pending.uid, "lobby", None, None)
+                .await
+                .is_err(),
+            "a member was admitted after drain completed"
+        );
+        assert!(app.hub.lock().await.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_voice_cannot_survive_move_away_and_back_or_channel_revocation() {
+        let (_temp, app, public) = admission_fixture().await;
+        let uid = crate::identity::key(&public).unwrap().0;
+        let (session, _) = admit(&app, "pending".into(), uid, "lobby", None, None)
+            .await
+            .unwrap();
+        let before = session.transmission.load(Ordering::Acquire);
+        assert!(voice_context_valid(&session, "lobby", before));
+        session.member.write().unwrap().channel = "elsewhere".into();
+        session.stop_voice().await;
+        session.member.write().unwrap().channel = "lobby".into();
+        assert!(
+            !voice_context_valid(&session, "lobby", before),
+            "returning to the same ID must not revive an old media handshake"
+        );
+        let now = session.transmission.load(Ordering::Acquire);
+        assert!(voice_context_valid(&session, "lobby", now));
+        session
+            .access
+            .write()
+            .unwrap()
+            .channels
+            .iter_mut()
+            .for_each(|c| c.capabilities.retain(|cap| *cap != JoinVoice));
+        assert!(!voice_context_valid(&session, "lobby", now));
+        session.end("test finished");
+        app.hub.lock().await.sessions.clear();
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_management_finishes_after_client_disconnect_and_keeps_its_budget() {
+        use futures::{SinkExt, StreamExt};
+        use p256::ecdsa::{signature::Signer, Signature};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as Wire};
+        let (_temp, app, public) = admission_fixture().await;
+        let private = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let admin_public =
+            STANDARD.encode(private.verifying_key().to_encoded_point(false).as_bytes());
+        app.store
+            .recover_identity(admin_public.clone())
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routes = router(app.clone());
+        let cancel = app.shutdown.clone();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+            .unwrap();
+        });
+        let (mut socket, _) = connect_async(format!("ws://{address}/api/ycall/ws"))
+            .await
+            .unwrap();
+        let Wire::Text(challenge) = socket.next().await.unwrap().unwrap() else {
+            panic!("challenge")
+        };
+        let Event::Challenge { server, nonce, .. } = serde_json::from_str(&challenge).unwrap()
+        else {
+            panic!("challenge")
+        };
+        let signature: Signature = private
+            .sign(crate::identity::challenge(&server, &nonce, "http://localhost:3040").as_bytes());
+        socket.send(Wire::Text(serde_json::json!({"type":"auth","version":1,"audience":"http://localhost:3040","public_key":admin_public,"signature":STANDARD.encode(signature.to_bytes()),"nickname":"operator","password":""}).to_string().into())).await.unwrap();
+        let Wire::Text(welcome) = socket.next().await.unwrap().unwrap() else {
+            panic!("welcome")
+        };
+        assert!(matches!(
+            serde_json::from_str::<Event>(&welcome).unwrap(),
+            Event::Welcome { .. }
+        ));
+        let accepted_session = app
+            .hub
+            .lock()
+            .await
+            .sessions
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = app.store.clone();
+        let blocker = tokio::spawn(async move {
+            store
+                .call(move |_| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        ready_rx.await.unwrap();
+        socket.send(Wire::Text(serde_json::json!({"type":"manage","request":"owned","command":{"type":"channel","id":null,"name":"committed once"}}).to_string().into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.management.0.available_permits() == 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        socket.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), accepted_session.cancel.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(app.management.0.available_permits(), 3);
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !app.hub.lock().await.sessions.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        app.drain().await.unwrap();
+        serving.await.unwrap();
+        assert!(app.management.idle());
+        assert_eq!(
+            app.store
+                .channels()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|c| c.name == "committed once")
+                .count(),
+            1
+        );
+        assert!(
+            !app.store
+                .authenticate(public, String::new())
+                .await
+                .unwrap()
+                .admin
+        );
+    }
+}

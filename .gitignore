@@ -1,0 +1,8 @@
+/target/
+/data/
+.env
+.env.local
+.env.ycall
+*.log
+*.sqlite3*
+*.key

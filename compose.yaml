@@ -1,0 +1,41 @@
+services:
+  ycall:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: server
+    image: ycall:local
+    restart: unless-stopped
+    init: true
+    env_file: .env.ycall
+    environment:
+      YCALL_BIND: 0.0.0.0:3040
+      YCALL_ALLOWED_ORIGINS: ${YCALL_ALLOWED_ORIGINS:?Set YCALL_ALLOWED_ORIGINS to the exact client origins in .env.ycall}
+      YCALL_SERVER_ORIGINS: ${YCALL_SERVER_ORIGINS:?Set YCALL_SERVER_ORIGINS to the exact API origins clients connect to in .env.ycall}
+      YCALL_PUBLIC_IP: ${YCALL_PUBLIC_IP:?Set YCALL_PUBLIC_IP to the media public IP in .env.ycall}
+      YCALL_DATABASE: /app/data/ycall.sqlite3
+      YCALL_MEDIA_BIND: 0.0.0.0
+      YCALL_MEDIA_PORT: ${YCALL_MEDIA_PORT:-30500}
+    ports:
+      - "${YCALL_HTTP_PUBLISH_IP:-127.0.0.1}:${YCALL_HTTP_PORT:-3040}:3040/tcp"
+      - "${YCALL_MEDIA_PORT:-30500}:${YCALL_MEDIA_PORT:-30500}/udp"
+    volumes:
+      - site-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    pids_limit: 256
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  site-data:

@@ -1,0 +1,679 @@
+use super::*;
+use crate::permissions::{GroupInput, GroupKind};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use tokio::task::JoinSet;
+
+async fn event(events: &mut mpsc::Receiver<Event>, kind: &str) -> Event {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("event channel closed");
+            if serde_json::to_value(&event).unwrap()["type"] == kind {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("event timeout")
+}
+
+async fn command(app: &Arc<App>, owner: &Arc<Session>, command: Command) -> Result<()> {
+    handle(
+        app,
+        owner,
+        PendingCommand {
+            command,
+            voice_cancel: owner.cancel.child_token(),
+        },
+    )
+    .await
+}
+
+async fn fixture() -> (tempfile::TempDir, Arc<App>) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("native.sqlite3");
+    let store = Store::open(&path).unwrap();
+    store
+        .channel(
+            AdminActor::Local,
+            None,
+            "text".into(),
+            Some(ChannelKind::Text),
+        )
+        .await
+        .unwrap();
+    store
+        .channel(
+            AdminActor::Local,
+            None,
+            "other".into(),
+            Some(ChannelKind::Voice),
+        )
+        .await
+        .unwrap();
+    let app = App::new(
+        Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            database: path,
+            origins: vec!["http://localhost:3040".into()],
+            server_origins: vec!["http://localhost:3040".into()],
+            media_bind: "127.0.0.1".parse().unwrap(),
+            media_public: None,
+            media_port: 0,
+        },
+        store,
+    )
+    .await
+    .unwrap();
+    (temp, app)
+}
+
+async fn member(app: &Arc<App>) -> (SigningKey, Arc<Session>, mpsc::Receiver<Event>) {
+    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let public = STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+    let uid = app
+        .store
+        .authenticate(public, String::new())
+        .await
+        .unwrap()
+        .uid;
+    let channel = app.store.default_channel().await.unwrap();
+    let (session, events) = admit(app, "native test".into(), uid, &channel, None, None)
+        .await
+        .unwrap();
+    (key, session, events)
+}
+
+async fn cleanup(app: Arc<App>) {
+    let sessions: Vec<_> = app.hub.lock().await.sessions.values().cloned().collect();
+    for session in sessions {
+        session.cancel.cancel();
+        session.stop_voice().await;
+    }
+    app.hub.lock().await.sessions.clear();
+    app.drain().await.unwrap();
+}
+
+struct Client {
+    socket: UdpSocket,
+    cipher: Cipher,
+    proof: Vec<u8>,
+}
+impl Client {
+    async fn connect(
+        app: &Arc<App>,
+        session: &Arc<Session>,
+        events: &mut mpsc::Receiver<Event>,
+        key: &SigningKey,
+    ) -> Self {
+        command(
+            app,
+            session,
+            Command::Voice {
+                request: "native".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let Event::VoiceEndpoint {
+            voice,
+            address,
+            server_key,
+            max_datagram,
+            max_opus,
+            ..
+        } = event(events, "voice_endpoint").await
+        else {
+            unreachable!()
+        };
+        assert_eq!(max_datagram, 1200);
+        assert_eq!(max_opus, 960);
+        let id = Uuid::parse_str(&voice).unwrap();
+        let prologue = format!("Ycall/native/v1/{}/{id}", app.server_id);
+        let remote = STANDARD.decode(server_key).unwrap();
+        let mut handshake = Builder::new(PATTERN.parse().unwrap())
+            .remote_public_key(&remote)
+            .unwrap()
+            .prologue(prologue.as_bytes())
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(address).await.unwrap();
+        let mut buffer = [0; MAX_DATAGRAM];
+        let n = handshake.write_message(&[], &mut buffer).unwrap();
+        let mut hello = header(id, 0);
+        hello.extend_from_slice(&buffer[..n]);
+        socket.send(&hello).await.unwrap();
+        let response = receive(&socket).await;
+        // Lost handshake response: bounded retransmission returns identical bytes.
+        socket.send(&hello).await.unwrap();
+        assert_eq!(receive(&socket).await, response);
+        handshake
+            .read_message(&response[HEADER..], &mut buffer)
+            .unwrap();
+        let hash = STANDARD.encode(handshake.get_handshake_hash());
+        let message = identity::challenge(&app.server_id, &hash, &format!("Ycall/native/v1/{id}"));
+        let signature: Signature = key.sign(message.as_bytes());
+        let mut auth = vec![AUTH];
+        auth.extend_from_slice(key.verifying_key().to_encoded_point(false).as_bytes());
+        auth.extend_from_slice(&signature.to_bytes());
+        let mut cipher = Cipher::new(id, handshake.into_stateless_transport_mode().unwrap());
+        let proof = cipher.seal(&auth).unwrap();
+        socket.send(&proof).await.unwrap();
+        if identity::key(&STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes()))
+            .unwrap()
+            .0
+            == session.member.read().unwrap().uid
+        {
+            let ready = receive(&socket).await;
+            // Lost Ready is recovered with the same ciphertext/nonce, not new encryption.
+            socket.send(&proof).await.unwrap();
+            assert_eq!(receive(&socket).await, ready);
+            assert_eq!(cipher.open(&ready).unwrap(), vec![READY]);
+            let state = event(events, "voice_state").await;
+            assert!(matches!(state, Event::VoiceState { state, .. } if state == "connected"));
+        }
+        Self {
+            socket,
+            cipher,
+            proof,
+        }
+    }
+    async fn send(&mut self, plain: &[u8]) -> Vec<u8> {
+        let packet = self.cipher.seal(plain).unwrap();
+        self.socket.send(&packet).await.unwrap();
+        packet
+    }
+    async fn audio(&mut self, sequence: u16, marker: u8) -> Vec<u8> {
+        let mut plain = vec![AUDIO];
+        plain.extend_from_slice(&sequence.to_be_bytes());
+        plain.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
+        plain.extend_from_slice(&[0xf8, 0xff, marker]);
+        self.send(&plain).await
+    }
+    async fn recv(&mut self) -> Vec<u8> {
+        self.cipher.open(&receive(&self.socket).await).unwrap()
+    }
+    async fn barrier(&mut self) {
+        self.send(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).await;
+        loop {
+            if self.recv().await[0] == PONG {
+                break;
+            }
+        }
+    }
+}
+async fn receive(socket: &UdpSocket) -> Vec<u8> {
+    let mut bytes = [0; MAX_DATAGRAM + 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    bytes[..n].to_vec()
+}
+
+#[tokio::test]
+async fn native_real_udp_rejects_forgery_replay_and_oversize_without_poisoning_nonce() {
+    let (_temp, app) = fixture().await;
+    let (key, owner, mut events) = member(&app).await;
+    let mut client = Client::connect(&app, &owner, &mut events, &key).await;
+    let mut broadcast = app
+        .hub
+        .lock()
+        .await
+        .rooms
+        .iter()
+        .find(|r| r.channel.id == "lobby")
+        .unwrap()
+        .media
+        .subscribe();
+    command(
+        &app,
+        &owner,
+        Command::Controls {
+            request: "open".into(),
+            send: true,
+            receive: true,
+        },
+    )
+    .await
+    .unwrap();
+    let packet = client.audio(1, 7).await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), broadcast.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.uid, owner.member.read().unwrap().uid);
+    assert_eq!(frame.packet.payload.as_ref(), &[0xf8, 0xff, 7]);
+    client.socket.send(&packet).await.unwrap();
+    let mut corrupt = packet.clone();
+    corrupt[HEADER..HEADER + 8].copy_from_slice(&1_000_000u64.to_be_bytes());
+    *corrupt.last_mut().unwrap() ^= 1;
+    client.socket.send(&corrupt).await.unwrap();
+    let mut too_long = header(client.cipher.id, 2);
+    too_long.resize(MAX_DATAGRAM + 10, 0);
+    client.socket.send(&too_long).await.unwrap();
+    client.barrier().await;
+    assert!(broadcast.try_recv().is_err());
+    client.audio(2, 8).await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), broadcast.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.packet.payload.as_ref(), &[0xf8, 0xff, 8]);
+    assert!(app.media.stats.rejected.load(Ordering::Relaxed) >= 2);
+    assert!(!client.proof.is_empty());
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_foreign_identity_cannot_bind_authenticated_control_session() {
+    let (_temp, app) = fixture().await;
+    let (_key, owner, mut events) = member(&app).await;
+    let wrong = SigningKey::random(&mut rand::rngs::OsRng);
+    let _client = Client::connect(&app, &owner, &mut events, &wrong).await;
+    assert!(
+        matches!(event(&mut events, "voice_state").await, Event::VoiceState { state, .. } if state == "failed")
+    );
+    assert!(app.media.routes.lock().unwrap().is_empty());
+    assert!(!owner.cancel.is_cancelled());
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_fanout_isolates_channels_and_stops_old_routes_on_move_revoke_and_stop() {
+    let (_temp, app) = fixture().await;
+    let (a_key, a, mut a_events) = member(&app).await;
+    let (b_key, b, mut b_events) = member(&app).await;
+    let (c_key, c, mut c_events) = member(&app).await;
+    let other = app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "other")
+        .unwrap()
+        .id;
+    command(
+        &app,
+        &c,
+        Command::Join {
+            request: "other".into(),
+            channel: other.clone(),
+            password: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut sender = Client::connect(&app, &a, &mut a_events, &a_key).await;
+    let mut receiver = Client::connect(&app, &b, &mut b_events, &b_key).await;
+    let mut isolated = Client::connect(&app, &c, &mut c_events, &c_key).await;
+    command(
+        &app,
+        &a,
+        Command::Controls {
+            request: "open".into(),
+            send: true,
+            receive: true,
+        },
+    )
+    .await
+    .unwrap();
+    sender.audio(1, 31).await;
+    let audio = receiver.recv().await;
+    assert_eq!(audio[0], AUDIO);
+    assert_eq!(&audio[3..46], a.member.read().unwrap().uid.as_bytes());
+    assert_eq!(&audio[audio.len() - 3..], &[0xf8, 0xff, 31]);
+    isolated.barrier().await; // No frame was delivered to the other room.
+    assert!(tokio::time::timeout(
+        Duration::from_millis(80),
+        isolated.socket.recv(&mut [0; 1200])
+    )
+    .await
+    .is_err());
+    let old_id = sender.cipher.id;
+    command(
+        &app,
+        &a,
+        Command::Join {
+            request: "move".into(),
+            channel: other,
+            password: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!app.media.routes.lock().unwrap().contains_key(&old_id));
+    sender.audio(2, 32).await;
+    assert!(tokio::time::timeout(
+        Duration::from_millis(80),
+        receiver.socket.recv(&mut [0; 1200])
+    )
+    .await
+    .is_err());
+    // Revoke via a real channel group, then use the same refresh path as management.
+    app.store
+        .save_group(
+            AdminActor::Local,
+            GroupInput {
+                id: None,
+                kind: GroupKind::Channel,
+                name: "silent".into(),
+                capabilities: vec![],
+                assignable: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let group = app
+        .store
+        .permission_config(AdminActor::Local)
+        .await
+        .unwrap()
+        .groups
+        .into_iter()
+        .find(|g| g.name == "silent")
+        .unwrap()
+        .id;
+    let b_uid = b.member.read().unwrap().uid.clone();
+    app.store
+        .assign_channel_group(AdminActor::Local, b_uid, "lobby".into(), Some(group))
+        .await
+        .unwrap();
+    {
+        let hub = app.hub.lock().await;
+        tokio::time::timeout(Duration::from_secs(2), refresh_access(&app, &hub))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(b.voice.lock().await.is_none());
+    assert!(!b.speak.load(Ordering::Acquire));
+    assert!(command(
+        &app,
+        &b,
+        Command::Controls {
+            request: "denied".into(),
+            send: true,
+            receive: true
+        }
+    )
+    .await
+    .is_err());
+    command(
+        &app,
+        &c,
+        Command::VoiceStop {
+            request: "stop".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(c.voice.lock().await.is_none());
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_queue_keeps_latest_timestamp_and_shutdown_releases_listener() {
+    let inbox = Inbox::default();
+    for i in 0..17 {
+        inbox.push(Datagram {
+            bytes: vec![i],
+            from: "127.0.0.1:1".parse().unwrap(),
+            at: Instant::now(),
+        });
+    }
+    assert_eq!(inbox.recv().await.bytes, vec![1]);
+    assert_eq!(inbox.stats.queue_drops.load(Ordering::Relaxed), 1);
+    let (_temp, app) = fixture().await;
+    let (key, owner, mut events) = member(&app).await;
+    let _client = Client::connect(&app, &owner, &mut events, &key).await;
+    let address = app.media.address;
+    app.shutdown.cancel();
+    assert!(
+        matches!(event(&mut events, "voice_state").await, Event::VoiceState { state, .. } if state == "stopped")
+    );
+    cleanup(app).await;
+    UdpSocket::bind(address)
+        .await
+        .expect("native listener retained after owner drop");
+}
+
+#[test]
+fn replay_window_accepts_reordering_but_not_duplicates_or_old_generations() {
+    let mut replay = Replay::default();
+    assert!(replay.accepts(0));
+    replay.commit(0);
+    assert!(!replay.accepts(0));
+    replay.commit(130);
+    assert!(!replay.accepts(2));
+    assert!(replay.accepts(3));
+    replay.commit(3);
+    assert!(!replay.accepts(3));
+    assert!(replay.accepts(129));
+}
+
+#[tokio::test]
+async fn native_pending_handshake_cancels_without_waiting_and_text_channels_are_rejected() {
+    let (_temp, app) = fixture().await;
+    let (_, owner, mut events) = member(&app).await;
+    command(
+        &app,
+        &owner,
+        Command::Voice {
+            request: "pending".into(),
+        },
+    )
+    .await
+    .unwrap();
+    event(&mut events, "voice_endpoint").await;
+    assert_eq!(app.media.routes.lock().unwrap().len(), 1);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        command(
+            &app,
+            &owner,
+            Command::VoiceStop {
+                request: "cancel".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(app.media.routes.lock().unwrap().is_empty());
+    let text = app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "text")
+        .unwrap()
+        .id;
+    command(
+        &app,
+        &owner,
+        Command::Join {
+            request: "text".into(),
+            channel: text,
+            password: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(command(
+        &app,
+        &owner,
+        Command::Voice {
+            request: "denied".into()
+        }
+    )
+    .await
+    .is_err());
+    assert!(owner.voice.lock().await.is_none());
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_shared_listener_survives_an_unreachable_peer() {
+    let endpoint = NativeUdp::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    endpoint.socket.send_to(b"probe", address).await.unwrap();
+    // Give a real OS ICMP Port Unreachable a bounded observation window. Systems
+    // that suppress ICMP still have to deliver the following live-peer packet.
+    tokio::select! {
+        _ = endpoint.cancel.cancelled() => panic!("one peer killed the shared listener"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    let route = Arc::new(Inbox::default());
+    let id = Uuid::new_v4();
+    endpoint
+        .routes
+        .lock()
+        .unwrap()
+        .insert(id, Arc::downgrade(&route));
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.send_to(&header(id, 0), endpoint.address)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), route.recv())
+        .await
+        .unwrap();
+    assert!(endpoint.healthy());
+    endpoint.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit 20-native-client, 4-sender, 10-second UDP forwarding measurement"]
+async fn native_twenty_clients_four_senders_measure_forwarding() {
+    let (_temp, app) = fixture().await;
+    let mut clients = Vec::new();
+    let mut sessions = Vec::new();
+    for i in 0..20 {
+        let (key, owner, mut events) = member(&app).await;
+        clients.push(Client::connect(&app, &owner, &mut events, &key).await);
+        command(
+            &app,
+            &owner,
+            Command::Controls {
+                request: "load".into(),
+                send: i < 4,
+                receive: true,
+            },
+        )
+        .await
+        .unwrap();
+        sessions.push((owner, events));
+    }
+    let start = Instant::now();
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut tasks = JoinSet::new();
+    for (index, mut client) in clients.into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut received = 0;
+            let mut sent = 0u16;
+            let mut ages = Vec::with_capacity(2500);
+            let mut bytes = [0; MAX_DATAGRAM];
+            loop {
+                tokio::select! {
+                    // Stop producers first, then keep every socket alive while
+                    // the last admitted datagrams drain. Simultaneous socket close
+                    // otherwise measures teardown ICMP as steady-state packet loss.
+                    _ = tokio::time::sleep_until(end + Duration::from_millis(200)) => break,
+                    _ = tick.tick(), if index < 4 && tokio::time::Instant::now() < end => {
+                        sent += 1;
+                        let stamp = (start.elapsed().as_micros() * 48 / 1000) as u32;
+                        let mut data = vec![AUDIO];
+                        data.extend_from_slice(&sent.to_be_bytes());
+                        data.extend_from_slice(&stamp.to_be_bytes());
+                        data.extend_from_slice(&[0xf8, 0xff, 0xfe]); // Opus silence, not PCM or a synthetic codec.
+                        client.send(&data).await;
+                    }
+                    result = client.socket.recv(&mut bytes) => {
+                        let n = result.unwrap();
+                        let data = client.cipher.open(&bytes[..n]).unwrap();
+                        assert_eq!(data[0], AUDIO);
+                        let offset = 47 + usize::from(data[46]) + 2;
+                        let stamp = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+                        let micros = start.elapsed().as_micros().saturating_sub(u128::from(stamp) * 1000 / 48);
+                        received += 1;
+                        if ages.len() < 5000 { ages.push(micros as u64); }
+                    }
+                }
+            }
+            (u64::from(sent), received, ages)
+        });
+    }
+    let mut sent = 0;
+    let mut received = 0;
+    let mut ages = Vec::new();
+    while let Some(task) = tasks.join_next().await {
+        let (s, r, samples) = task.unwrap();
+        sent += s;
+        received += r;
+        ages.extend(samples);
+    }
+    ages.sort_unstable();
+    assert!(!ages.is_empty());
+    let stats = app.media.counters();
+    println!(
+        "native_load={}",
+        serde_json::json!({
+            "clients":20, "senders":4, "seconds":10, "sent":sent, "received":received,
+            "expected_fanout":sent * 19, "p50_us":ages[ages.len()/2],
+            "p95_us":ages[ages.len()*95/100], "p99_us":ages[ages.len()*99/100],
+            "max_us":ages.last(), "server":stats,
+            "scope":"loopback debug encrypted Opus forwarding; not physical audio or WAN"
+        })
+    );
+    assert!(
+        received >= sent * 19 * 9 / 10,
+        "unexpectedly high loopback loss"
+    );
+    assert_eq!(stats["limited"], 0);
+    assert_eq!(stats["rejected"], 0);
+    cleanup(app).await;
+    drop(sessions);
+}
+
+#[tokio::test]
+async fn native_replacement_does_not_cancel_the_control_generation() {
+    let (_temp, app) = fixture().await;
+    let (_key, owner, mut events) = member(&app).await;
+    let control = owner.cancel.child_token();
+    native::start(&app, &owner, "first".into(), control.clone())
+        .await
+        .unwrap();
+    let Event::VoiceEndpoint { voice: first, .. } = event(&mut events, "voice_endpoint").await
+    else {
+        panic!()
+    };
+    native::start(&app, &owner, "second".into(), control.clone())
+        .await
+        .unwrap();
+    let Event::VoiceEndpoint { voice: second, .. } = event(&mut events, "voice_endpoint").await
+    else {
+        panic!()
+    };
+    assert_ne!(first, second);
+    assert!(!control.is_cancelled());
+    assert!(!owner
+        .voice
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .cancel
+        .is_cancelled());
+    control.cancel();
+    owner.stop_voice().await;
+    cleanup(app).await;
+}
