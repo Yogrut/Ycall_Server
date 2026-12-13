@@ -3,6 +3,9 @@ use crate::permissions::{GroupInput, GroupKind};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use tokio::task::JoinSet;
 
+// v2 defines only Opus; the byte exists so a future codec can be added.
+const CODEC_OPUS: u8 = 0;
+
 async fn event(events: &mut mpsc::Receiver<Event>, kind: &str) -> Event {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -116,6 +119,7 @@ impl Client {
         .unwrap();
         let Event::VoiceEndpoint {
             voice,
+            protocol,
             address,
             server_key,
             max_datagram,
@@ -125,10 +129,11 @@ impl Client {
         else {
             unreachable!()
         };
+        assert_eq!(protocol, 2);
         assert_eq!(max_datagram, 1200);
         assert_eq!(max_opus, 960);
         let id = Uuid::parse_str(&voice).unwrap();
-        let prologue = format!("Ycall/native/v1/{}/{id}", app.server_id);
+        let prologue = format!("Ycall/native/v2/{}/{id}", app.server_id);
         let remote = STANDARD.decode(server_key).unwrap();
         let mut handshake = Builder::new(PATTERN.parse().unwrap())
             .remote_public_key(&remote)
@@ -152,7 +157,7 @@ impl Client {
             .read_message(&response[HEADER..], &mut buffer)
             .unwrap();
         let hash = STANDARD.encode(handshake.get_handshake_hash());
-        let message = identity::challenge(&app.server_id, &hash, &format!("Ycall/native/v1/{id}"));
+        let message = identity::challenge(&app.server_id, &hash, &format!("Ycall/native/v2/{id}"));
         let signature: Signature = key.sign(message.as_bytes());
         let mut auth = vec![AUTH];
         auth.extend_from_slice(key.verifying_key().to_encoded_point(false).as_bytes());
@@ -185,7 +190,7 @@ impl Client {
         packet
     }
     async fn audio(&mut self, sequence: u16, marker: u8) -> Vec<u8> {
-        let mut plain = vec![AUDIO];
+        let mut plain = vec![AUDIO, CODEC_OPUS];
         plain.extend_from_slice(&sequence.to_be_bytes());
         plain.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
         plain.extend_from_slice(&[0xf8, 0xff, marker]);
@@ -323,7 +328,13 @@ async fn native_fanout_isolates_channels_and_stops_old_routes_on_move_revoke_and
     sender.audio(1, 31).await;
     let audio = receiver.recv().await;
     assert_eq!(audio[0], AUDIO);
-    assert_eq!(&audio[3..46], a.member.read().unwrap().uid.as_bytes());
+    assert_eq!(audio[1], a.member.read().unwrap().slot as u8);
+    assert_eq!(audio[3], CODEC_OPUS);
+    assert_eq!(u16::from_be_bytes([audio[6], audio[7]]), 1);
+    assert_eq!(
+        u32::from_be_bytes([audio[8], audio[9], audio[10], audio[11]]),
+        960
+    );
     assert_eq!(&audio[audio.len() - 3..], &[0xf8, 0xff, 31]);
     isolated.barrier().await; // No frame was delivered to the other room.
     assert!(tokio::time::timeout(
@@ -606,8 +617,7 @@ async fn native_twenty_clients_four_senders_measure_forwarding() {
                         let n = result.unwrap();
                         let data = client.cipher.open(&bytes[..n]).unwrap();
                         assert_eq!(data[0], AUDIO);
-                        let offset = 47 + usize::from(data[46]) + 2;
-                        let stamp = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+                        let stamp = u32::from_be_bytes(data[8..12].try_into().unwrap());
                         let micros = start.elapsed().as_micros().saturating_sub(u128::from(stamp) * 1000 / 48);
                         received += 1;
                         if ages.len() < 5000 { ages.push(micros as u64); }
@@ -681,6 +691,35 @@ async fn native_replacement_does_not_cancel_the_control_generation() {
     control.cancel();
     owner.stop_voice().await;
     cleanup(app).await;
+}
+
+#[test]
+fn downstream_audio_v2_header_carries_slot_priority_codec_epoch_sequence_and_timestamp() {
+    let frame = Frame {
+        slot: 3,
+        uid: "u".repeat(43),
+        codec: CODEC_OPUS,
+        packet: OpusPacket {
+            sequence_number: 7,
+            timestamp: 960,
+            payload: bytes::Bytes::copy_from_slice(&[0xf8, 0xff]),
+        },
+        source: CancellationToken::new(),
+        transmission: Arc::new(AtomicU64::new(5)),
+        epoch: 5,
+        at: Instant::now(),
+        priority: Arc::new(AtomicBool::new(true)),
+    };
+    let data = encode_audio(&frame);
+    assert_eq!(data.len(), 14);
+    assert_eq!(&data[..4], &[AUDIO, 3, 1, CODEC_OPUS]);
+    assert_eq!(u16::from_be_bytes([data[4], data[5]]), 5);
+    assert_eq!(u16::from_be_bytes([data[6], data[7]]), 7);
+    assert_eq!(
+        u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
+        960
+    );
+    assert_eq!(&data[12..], &[0xf8, 0xff]);
 }
 
 #[test]

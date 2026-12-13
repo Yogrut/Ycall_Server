@@ -17,6 +17,10 @@ const READY: u8 = 1;
 const AUDIO: u8 = 2;
 const PING: u8 = 3;
 const PONG: u8 = 4;
+// Reserved for receiver loss/jitter feedback; v2 only reserves the type.
+const FEEDBACK: u8 = 5;
+// Wire version. `protocol::VERSION` is the control protocol version, not this.
+const WIRE_VERSION: u8 = 2;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
 // Byte budget per session. A 120 packets/second ceiling rejected 10 ms frames
@@ -151,7 +155,7 @@ impl NativeUdp {
                 };
                 let at = Instant::now();
                 if !(HEADER..=MAX_DATAGRAM).contains(&len)
-                    || bytes[..3] != *b"YC\x01"
+                    || bytes[..3] != [b'Y', b'C', WIRE_VERSION]
                     || !matches!(bytes[3], 0 | 2)
                 {
                     continue;
@@ -253,7 +257,7 @@ pub(super) async fn start(
     // snow::Keypair is a plain Vec owner. Keep its temporary private material in
     // a zeroizing guard even when constructing the responder returns an error.
     let private = Zeroizing::new(std::mem::take(&mut keys.private));
-    let prologue = format!("Ycall/native/v1/{}/{id}", app.server_id);
+    let prologue = format!("Ycall/native/v2/{}/{id}", app.server_id);
     let handshake = Builder::new(PATTERN.parse()?)
         .local_private_key(&private)?
         .prologue(prologue.as_bytes())?
@@ -318,6 +322,7 @@ pub(super) async fn start(
     owner.emit(Event::VoiceEndpoint {
         request,
         voice: id.to_string(),
+        protocol: WIRE_VERSION,
         address: endpoint.address.to_string(),
         server_key: STANDARD.encode(keys.public),
         max_datagram: MAX_DATAGRAM as u16,
@@ -407,7 +412,7 @@ impl Worker {
             &STANDARD.encode(&proof[66..]),
             &self.server_id,
             &hash,
-            &format!("Ycall/native/v1/{}", self.id),
+            &format!("Ycall/native/v2/{}", self.id),
         )?;
         if uid != self.own.uid {
             bail!("原生语音身份与控制连接不匹配");
@@ -421,8 +426,6 @@ impl Worker {
         let mut down = self.down.resubscribe();
         let mut idle = tokio::time::Instant::now() + IDLE_LIMIT;
         let mut admission = Admission::default();
-        let mut last_epoch = u64::MAX;
-        let mut publisher = String::new();
         loop {
             // Custom in-memory inboxes do not consume Tokio's cooperative budget
             // themselves. Yield under a flood and fairly poll both media directions.
@@ -448,7 +451,7 @@ impl Worker {
                     };
                     idle = tokio::time::Instant::now() + IDLE_LIMIT;
                     match data.first().copied() {
-                        Some(AUDIO) if (8..=7 + MAX_OPUS).contains(&data.len()) => {
+                        Some(AUDIO) if (9..=8 + MAX_OPUS).contains(&data.len()) => {
                             if packet.at.elapsed() > MAX_PACKET_AGE {
                                 self.stats.expired.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -456,22 +459,22 @@ impl Worker {
                             if !self.owner.send.load(Ordering::Acquire)
                                 || !self.owner.speak.load(Ordering::Acquire) { continue; }
                             let epoch = self.owner.transmission.load(Ordering::Acquire);
-                            if epoch != last_epoch {
-                                publisher = format!("{}:{epoch}", self.id);
-                                last_epoch = epoch;
-                            }
+                            let codec = data[1];
                             let _ = self.media.send(Frame {
-                                slot: self.own.slot as usize, uid: self.own.uid.clone(),
-                                publisher: publisher.clone(),
+                                slot: self.own.slot as usize,
+                                uid: self.own.uid.clone(),
+                                codec,
                                 packet: OpusPacket {
-                                        sequence_number: u16::from_be_bytes(data[1..3].try_into().unwrap()),
-                                        timestamp: u32::from_be_bytes(data[3..7].try_into().unwrap()),
-                                    payload: bytes::Bytes::copy_from_slice(&data[7..]),
+                                    sequence_number: u16::from_be_bytes(data[2..4].try_into().unwrap()),
+                                    timestamp: u32::from_be_bytes(data[4..8].try_into().unwrap()),
+                                    payload: bytes::Bytes::copy_from_slice(&data[8..]),
                                 },
                                 source: self.cancel.clone(), transmission: self.owner.transmission.clone(),
                                 epoch, at: packet.at, priority: self.owner.priority.clone(),
                             });
                         }
+                        // Reserved in v2: receiver feedback would be parsed here.
+                        Some(FEEDBACK) => {}
                         Some(PING) if data.len() == 9 => {
                             let mut reply = data;
                             reply[0] = PONG;
@@ -494,7 +497,7 @@ impl Worker {
                         self.stats.oversized.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let data = encode_audio(&frame)?;
+                    let data = encode_audio(&frame);
                     let sealed = cipher.seal(&data)?;
                     // Check again after encoding; never send a queued old generation.
                     if !accepts_frame(&self.owner, &frame) { continue; }
@@ -517,29 +520,33 @@ impl Worker {
 #[path = "native_tests.rs"]
 mod tests;
 
+// v2 keeps the 20-byte clear header. snow's stateless transport API has no
+// associated data, so the header is not AEAD-authenticated; every field is
+// checked by equality instead (magic/version/kind in `open`, session UUID
+// against this cipher), so tampering only drops the packet.
 fn header(id: Uuid, kind: u8) -> Vec<u8> {
     let mut data = Vec::with_capacity(MAX_DATAGRAM);
-    data.extend_from_slice(&[b'Y', b'C', 1, kind]);
+    data.extend_from_slice(&[b'Y', b'C', WIRE_VERSION, kind]);
     data.extend_from_slice(id.as_bytes());
     data
 }
 
-fn encode_audio(frame: &Frame) -> Result<Vec<u8>> {
-    if frame.uid.len() != 43 || frame.publisher.len() > 128 {
-        bail!("语音来源无效");
-    }
-    let mut data = vec![
+/// v2 downlink AUDIO: type, slot, priority, codec, epoch (u16), sequence,
+/// timestamp, payload. The 43-byte speaker UID and publisher string are gone;
+/// listeners resolve slot to UID from the control snapshot.
+fn encode_audio(frame: &Frame) -> Vec<u8> {
+    let mut data = Vec::with_capacity(12 + frame.packet.payload.len());
+    data.extend_from_slice(&[
         AUDIO,
         frame.slot as u8,
         u8::from(frame.priority.load(Ordering::Acquire)),
-    ];
-    data.extend_from_slice(frame.uid.as_bytes());
-    data.push(frame.publisher.len() as u8);
-    data.extend_from_slice(frame.publisher.as_bytes());
+        frame.codec,
+    ]);
+    data.extend_from_slice(&(frame.epoch as u16).to_be_bytes());
     data.extend_from_slice(&frame.packet.sequence_number.to_be_bytes());
     data.extend_from_slice(&frame.packet.timestamp.to_be_bytes());
     data.extend_from_slice(&frame.packet.payload);
-    Ok(data)
+    data
 }
 
 struct Cipher {
@@ -576,7 +583,7 @@ impl Cipher {
     }
     fn open(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
         if !(HEADER + 8 + 16..=MAX_DATAGRAM).contains(&packet.len())
-            || packet[..4] != [b'Y', b'C', 1, 2]
+            || packet[..4] != [b'Y', b'C', WIRE_VERSION, 2]
             || packet[4..HEADER] != *self.id.as_bytes()
         {
             bail!("语音包头无效");

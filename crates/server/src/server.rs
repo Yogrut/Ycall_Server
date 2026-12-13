@@ -42,7 +42,7 @@ mod native;
 struct Frame {
     slot: usize,
     uid: String,
-    publisher: String,
+    codec: u8,
     packet: OpusPacket,
     source: CancellationToken,
     transmission: Arc<AtomicU64>,

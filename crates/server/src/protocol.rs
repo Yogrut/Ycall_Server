@@ -465,6 +465,7 @@ pub enum Event {
     VoiceEndpoint {
         request: String,
         voice: String,
+        protocol: u8,
         address: String,
         server_key: String,
         max_datagram: u16,
