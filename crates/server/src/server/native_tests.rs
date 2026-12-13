@@ -447,11 +447,16 @@ fn replay_window_accepts_reordering_but_not_duplicates_or_old_generations() {
     replay.commit(0);
     assert!(!replay.accepts(0));
     replay.commit(130);
-    assert!(!replay.accepts(2));
+    // 128 behind is inside the widened 256-bit window.
+    assert!(replay.accepts(2));
     assert!(replay.accepts(3));
     replay.commit(3);
     assert!(!replay.accepts(3));
     assert!(replay.accepts(129));
+    // A jump past the window drops everything older than 256.
+    replay.commit(430);
+    assert!(!replay.accepts(174));
+    assert!(replay.accepts(175));
 }
 
 #[tokio::test]
@@ -676,4 +681,37 @@ async fn native_replacement_does_not_cancel_the_control_generation() {
     control.cancel();
     owner.stop_voice().await;
     cleanup(app).await;
+}
+
+#[test]
+fn admission_limits_bytes_without_a_packet_ceiling() {
+    let mut admission = Admission::default();
+    // The retired 120 packets/second ceiling rejected 10 ms frames and redundancy.
+    for _ in 0..1000 {
+        assert!(admission.accept(52));
+    }
+    assert!(admission.accept(20_000));
+    assert!(!admission.accept(1));
+}
+
+#[test]
+fn replay_window_accepts_unseen_packets_within_256_and_rejects_older() {
+    let mut replay = Replay::default();
+    replay.commit(1000);
+    assert!(replay.accepts(999));
+    replay.commit(999);
+    assert!(!replay.accepts(999));
+    assert!(replay.accepts(745));
+    replay.commit(745);
+    assert!(!replay.accepts(745));
+    assert!(!replay.accepts(744));
+}
+
+#[test]
+fn replay_window_resets_when_jumping_past_the_window() {
+    let mut replay = Replay::default();
+    replay.commit(10);
+    replay.commit(310);
+    assert!(replay.accepts(55));
+    assert!(!replay.accepts(54));
 }

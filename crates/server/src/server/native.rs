@@ -19,6 +19,12 @@ const PING: u8 = 3;
 const PONG: u8 = 4;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
+// Byte budget per session. A 120 packets/second ceiling rejected 10 ms frames
+// and redundancy; the byte budget alone bounds the packet rate because every
+// valid datagram has a fixed minimum size.
+const MAX_BYTES_PER_SECOND: usize = 72_000;
+// 256-bit replay window: about one second of five-speaker fan-out at 250 pps.
+const REPLAY_WINDOW: u64 = 256;
 
 struct Datagram {
     bytes: Vec<u8>,
@@ -592,45 +598,67 @@ impl Cipher {
 #[derive(Default)]
 struct Replay {
     latest: Option<u64>,
-    seen: u128,
+    // Bit 0 is `latest`; bit n is `latest - n`.
+    seen: [u64; 4],
 }
 impl Replay {
     fn accepts(&self, nonce: u64) -> bool {
         match self.latest {
             None => true,
             Some(last) if nonce > last => true,
-            Some(last) => last - nonce < 128 && self.seen & (1 << (last - nonce)) == 0,
+            Some(last) => {
+                let delta = last - nonce;
+                delta < REPLAY_WINDOW && self.seen[(delta / 64) as usize] & (1 << (delta % 64)) == 0
+            }
         }
     }
     fn commit(&mut self, nonce: u64) {
         match self.latest {
             None => {
                 self.latest = Some(nonce);
-                self.seen = 1;
+                self.seen = [1, 0, 0, 0];
             }
             Some(last) if nonce > last => {
-                self.seen = if nonce - last >= 128 {
-                    1
-                } else {
-                    (self.seen << (nonce - last)) | 1
-                };
+                self.seen = shift_seen(&self.seen, nonce - last);
+                self.seen[0] |= 1;
                 self.latest = Some(nonce);
             }
-            Some(last) => self.seen |= 1 << (last - nonce),
+            Some(last) => {
+                let delta = last - nonce;
+                if delta < REPLAY_WINDOW {
+                    self.seen[(delta / 64) as usize] |= 1 << (delta % 64);
+                }
+            }
         }
     }
 }
 
+/// Shift the window so that old bit `n` becomes bit `n + delta`; bit 0 is newest.
+fn shift_seen(seen: &[u64; 4], delta: u64) -> [u64; 4] {
+    if delta >= REPLAY_WINDOW {
+        return [0; 4];
+    }
+    let words = (delta / 64) as usize;
+    let bits = (delta % 64) as u32;
+    let mut out = [0u64; 4];
+    for index in (words..4).rev() {
+        let source = index - words;
+        out[index] = seen[source] << bits;
+        if bits > 0 && source > 0 {
+            out[index] |= seen[source - 1] >> (64 - bits);
+        }
+    }
+    out
+}
+
 struct Admission {
     start: Instant,
-    packets: usize,
     bytes: usize,
 }
 impl Default for Admission {
     fn default() -> Self {
         Self {
             start: Instant::now(),
-            packets: 0,
             bytes: 0,
         }
     }
@@ -640,8 +668,7 @@ impl Admission {
         if self.start.elapsed() >= Duration::from_secs(1) {
             *self = Self::default();
         }
-        self.packets += 1;
         self.bytes += size;
-        self.packets <= 120 && self.bytes <= 72_000
+        self.bytes <= MAX_BYTES_PER_SECOND
     }
 }
