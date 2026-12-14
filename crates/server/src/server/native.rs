@@ -21,10 +21,11 @@ const PONG: u8 = 4;
 const FEEDBACK: u8 = 5;
 // Wire version. `protocol::VERSION` is the control protocol version, not this.
 const WIRE_VERSION: u8 = 2;
-// A captured, newer packet relayed from another address can move the downlink
-// for at most one interval; the next genuine packet moves it back. WireGuard
-// accepts the same trade-off.
-const ROAM_INTERVAL: Duration = Duration::from_secs(2);
+// A captured, newer packet relayed from another address can misdirect the
+// downlink for about one interval; the real client's following packets are
+// dropped during that window, then move the peer back. WireGuard accepts the
+// same trade-off; the short interval only damps address flapping.
+const ROAM_INTERVAL: Duration = Duration::from_millis(200);
 // v2 defines only Opus; unknown codec ids are dropped so listeners never see
 // payloads they cannot decode.
 const CODEC_OPUS: u8 = 0;

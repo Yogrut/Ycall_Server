@@ -723,7 +723,7 @@ fn downstream_audio_v2_header_carries_slot_priority_codec_epoch_sequence_and_tim
 fn roam_updates_are_limited_to_one_per_interval() {
     let now = Instant::now();
     assert!(roam_allowed(None, now));
-    assert!(!roam_allowed(Some(now - Duration::from_secs(1)), now));
+    assert!(!roam_allowed(Some(now - Duration::from_millis(100)), now));
     assert!(roam_allowed(Some(now - ROAM_INTERVAL), now));
 }
 
@@ -806,18 +806,6 @@ async fn native_roams_only_for_authenticated_newer_packets_and_limits_updates() 
     let second = receiver.recv().await;
     assert_eq!(&second[second.len() - 3..], &[0xf8, 0xff, 2]);
     assert_eq!(app.media.stats.roams.load(Ordering::Relaxed), 1);
-    let mut buffer = [0; 256];
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), first_socket.recv(&mut buffer))
-            .await
-            .is_err()
-    );
-
-    // PING is answered at the current address.
-    let ping = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
-    sender.socket.send(&ping).await.unwrap();
-    let raw = receive(&sender.socket).await;
-    assert_eq!(sender.cipher.open(&raw).unwrap().0[0], PONG);
 
     // A third address inside the interval is ignored; the second stays current.
     let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -826,11 +814,25 @@ async fn native_roams_only_for_authenticated_newer_packets_and_limits_updates() 
     third.send(&too_soon).await.unwrap();
     let mut buffer = [0; 256];
     assert!(
-        tokio::time::timeout(Duration::from_millis(250), third.recv(&mut buffer))
+        tokio::time::timeout(Duration::from_millis(100), third.recv(&mut buffer))
             .await
             .is_err()
     );
     assert_eq!(app.media.stats.roams.load(Ordering::Relaxed), 1);
+
+    // PING is answered at the current address.
+    let ping = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+    sender.socket.send(&ping).await.unwrap();
+    let raw = receive(&sender.socket).await;
+    assert_eq!(sender.cipher.open(&raw).unwrap().0[0], PONG);
+
+    // The old address receives nothing.
+    let mut buffer = [0; 256];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), first_socket.recv(&mut buffer))
+            .await
+            .is_err()
+    );
     let still_here = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
     sender.socket.send(&still_here).await.unwrap();
     let raw = receive(&sender.socket).await;
