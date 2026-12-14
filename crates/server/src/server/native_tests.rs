@@ -3,9 +3,6 @@ use crate::permissions::{GroupInput, GroupKind};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use tokio::task::JoinSet;
 
-// v2 defines only Opus; the byte exists so a future codec can be added.
-const CODEC_OPUS: u8 = 0;
-
 async fn event(events: &mut mpsc::Receiver<Event>, kind: &str) -> Event {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -174,7 +171,7 @@ impl Client {
             // Lost Ready is recovered with the same ciphertext/nonce, not new encryption.
             socket.send(&proof).await.unwrap();
             assert_eq!(receive(&socket).await, ready);
-            assert_eq!(cipher.open(&ready).unwrap(), vec![READY]);
+            assert_eq!(cipher.open(&ready).unwrap().0, vec![READY]);
             let state = event(events, "voice_state").await;
             assert!(matches!(state, Event::VoiceState { state, .. } if state == "connected"));
         }
@@ -197,7 +194,7 @@ impl Client {
         self.send(&plain).await
     }
     async fn recv(&mut self) -> Vec<u8> {
-        self.cipher.open(&receive(&self.socket).await).unwrap()
+        self.cipher.open(&receive(&self.socket).await).unwrap().0
     }
     async fn barrier(&mut self) {
         self.send(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).await;
@@ -615,7 +612,7 @@ async fn native_twenty_clients_four_senders_measure_forwarding() {
                     }
                     result = client.socket.recv(&mut bytes) => {
                         let n = result.unwrap();
-                        let data = client.cipher.open(&bytes[..n]).unwrap();
+                        let data = client.cipher.open(&bytes[..n]).unwrap().0;
                         assert_eq!(data[0], AUDIO);
                         let stamp = u32::from_be_bytes(data[8..12].try_into().unwrap());
                         let micros = start.elapsed().as_micros().saturating_sub(u128::from(stamp) * 1000 / 48);
@@ -720,6 +717,125 @@ fn downstream_audio_v2_header_carries_slot_priority_codec_epoch_sequence_and_tim
         960
     );
     assert_eq!(&data[12..], &[0xf8, 0xff]);
+}
+
+#[test]
+fn roam_updates_are_limited_to_one_per_interval() {
+    let now = Instant::now();
+    assert!(roam_allowed(None, now));
+    assert!(!roam_allowed(Some(now - Duration::from_secs(1)), now));
+    assert!(roam_allowed(Some(now - ROAM_INTERVAL), now));
+}
+
+#[tokio::test]
+async fn native_drops_unknown_codec_ids() {
+    let (_temp, app) = fixture().await;
+    let (a_key, a, mut a_events) = member(&app).await;
+    let (b_key, b, mut b_events) = member(&app).await;
+    let mut sender = Client::connect(&app, &a, &mut a_events, &a_key).await;
+    let mut receiver = Client::connect(&app, &b, &mut b_events, &b_key).await;
+    command(
+        &app,
+        &a,
+        Command::Controls {
+            request: "open".into(),
+            send: true,
+            receive: true,
+        },
+    )
+    .await
+    .unwrap();
+    let mut unknown = vec![AUDIO, 1];
+    unknown.extend_from_slice(&1u16.to_be_bytes());
+    unknown.extend_from_slice(&0u32.to_be_bytes());
+    unknown.extend_from_slice(&[0xf8, 0xff]);
+    sender.send(&unknown).await;
+    let mut buffer = [0; MAX_DATAGRAM];
+    assert!(tokio::time::timeout(
+        Duration::from_millis(150),
+        receiver.socket.recv(&mut buffer)
+    )
+    .await
+    .is_err());
+    assert_eq!(app.media.stats.codec_rejected.load(Ordering::Relaxed), 1);
+    sender.audio(2, 9).await;
+    let audio = receiver.recv().await;
+    assert_eq!(&audio[audio.len() - 3..], &[0xf8, 0xff, 9]);
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_roams_only_for_authenticated_newer_packets_and_limits_updates() {
+    let (_temp, app) = fixture().await;
+    let (a_key, a, mut a_events) = member(&app).await;
+    let (b_key, b, mut b_events) = member(&app).await;
+    let mut sender = Client::connect(&app, &a, &mut a_events, &a_key).await;
+    let mut receiver = Client::connect(&app, &b, &mut b_events, &b_key).await;
+    command(
+        &app,
+        &a,
+        Command::Controls {
+            request: "open".into(),
+            send: true,
+            receive: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let first_packet = sender.audio(1, 1).await;
+    let first = receiver.recv().await;
+    assert_eq!(&first[first.len() - 3..], &[0xf8, 0xff, 1]);
+
+    // Unauthenticated and replayed datagrams from another address must not move it.
+    let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    rogue.connect(app.media.address).await.unwrap();
+    rogue.send(b"not-a-packet").await.unwrap();
+    rogue.send(&first_packet).await.unwrap();
+    let ping = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+    sender.socket.send(&ping).await.unwrap();
+    let raw = receive(&sender.socket).await;
+    assert_eq!(sender.cipher.open(&raw).unwrap().0[0], PONG);
+    assert_eq!(app.media.stats.roams.load(Ordering::Relaxed), 0);
+
+    // A newer authenticated packet from a new address moves the downlink there.
+    let second_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    second_socket.connect(app.media.address).await.unwrap();
+    let first_socket = std::mem::replace(&mut sender.socket, second_socket);
+    sender.audio(2, 2).await;
+    let second = receiver.recv().await;
+    assert_eq!(&second[second.len() - 3..], &[0xf8, 0xff, 2]);
+    assert_eq!(app.media.stats.roams.load(Ordering::Relaxed), 1);
+    let mut buffer = [0; 256];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), first_socket.recv(&mut buffer))
+            .await
+            .is_err()
+    );
+
+    // PING is answered at the current address.
+    let ping = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+    sender.socket.send(&ping).await.unwrap();
+    let raw = receive(&sender.socket).await;
+    assert_eq!(sender.cipher.open(&raw).unwrap().0[0], PONG);
+
+    // A third address inside the interval is ignored; the second stays current.
+    let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    third.connect(app.media.address).await.unwrap();
+    let too_soon = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+    third.send(&too_soon).await.unwrap();
+    let mut buffer = [0; 256];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), third.recv(&mut buffer))
+            .await
+            .is_err()
+    );
+    assert_eq!(app.media.stats.roams.load(Ordering::Relaxed), 1);
+    let still_here = sender.cipher.seal(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+    sender.socket.send(&still_here).await.unwrap();
+    let raw = receive(&sender.socket).await;
+    assert_eq!(sender.cipher.open(&raw).unwrap().0[0], PONG);
+    cleanup(app).await;
 }
 
 #[test]

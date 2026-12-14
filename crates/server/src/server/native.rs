@@ -21,6 +21,13 @@ const PONG: u8 = 4;
 const FEEDBACK: u8 = 5;
 // Wire version. `protocol::VERSION` is the control protocol version, not this.
 const WIRE_VERSION: u8 = 2;
+// A captured, newer packet relayed from another address can move the downlink
+// for at most one interval; the next genuine packet moves it back. WireGuard
+// accepts the same trade-off.
+const ROAM_INTERVAL: Duration = Duration::from_secs(2);
+// v2 defines only Opus; unknown codec ids are dropped so listeners never see
+// payloads they cannot decode.
+const CODEC_OPUS: u8 = 0;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
 // Byte budget per session. A 120 packets/second ceiling rejected 10 ms frames
@@ -83,6 +90,8 @@ struct Stats {
     forwarded: AtomicU64,
     send_timeouts: AtomicU64,
     peer_errors: AtomicU64,
+    roams: AtomicU64,
+    codec_rejected: AtomicU64,
 }
 impl NativeUdp {
     #[cfg(test)]
@@ -102,6 +111,8 @@ impl NativeUdp {
             "forwarded": self.stats.forwarded.load(Ordering::Relaxed),
             "send_timeouts": self.stats.send_timeouts.load(Ordering::Relaxed),
             "peer_errors": self.stats.peer_errors.load(Ordering::Relaxed),
+            "roams": self.stats.roams.load(Ordering::Relaxed),
+            "codec_rejected": self.stats.codec_rejected.load(Ordering::Relaxed),
         })
     }
     pub(super) async fn bind(bind: SocketAddr, public: Option<IpAddr>) -> Result<Self> {
@@ -382,24 +393,27 @@ impl Worker {
         if handshake.read_message(&hello.bytes[HEADER..], &mut plain)? != 0 {
             bail!("原生握手不接收业务数据");
         }
+        // The handshake pins the first source address. After the AUTH proof is
+        // verified, a newer authenticated packet from another address may move it.
+        let mut peer = hello.from;
         let mut response = header(self.id, 1);
         let mut output = [0; MAX_DATAGRAM];
         let n = handshake.write_message(&[], &mut output)?;
         response.extend_from_slice(&output[..n]);
         let hash = STANDARD.encode(handshake.get_handshake_hash());
         let mut cipher = Cipher::new(self.id, handshake.into_stateless_transport_mode()?);
-        self.send(hello.from, &response).await?;
+        self.send(peer, &response).await?;
         let mut retries = 0;
         let proof = loop {
             tokio::task::consume_budget().await;
             let packet = tokio::time::timeout_at(deadline, self.inbox.recv()).await?;
-            if packet.from != hello.from {
+            if packet.from != peer {
                 continue;
             }
             if packet.bytes == hello.bytes && retries < 3 {
                 retries += 1;
-                self.send(hello.from, &response).await?;
-            } else if let Ok(data) = cipher.open(&packet.bytes) {
+                self.send(peer, &response).await?;
+            } else if let Ok((data, _)) = cipher.open(&packet.bytes) {
                 break (data, packet.bytes);
             }
         };
@@ -418,7 +432,7 @@ impl Worker {
             bail!("原生语音身份与控制连接不匹配");
         }
         let ready = cipher.seal(&[READY])?;
-        self.send(hello.from, &ready).await?;
+        self.send(peer, &ready).await?;
         self.owner.emit(Event::VoiceState {
             voice: self.id.to_string(),
             state: "connected".into(),
@@ -426,6 +440,7 @@ impl Worker {
         let mut down = self.down.resubscribe();
         let mut idle = tokio::time::Instant::now() + IDLE_LIMIT;
         let mut admission = Admission::default();
+        let mut last_roam: Option<Instant> = None;
         loop {
             // Custom in-memory inboxes do not consume Tokio's cooperative budget
             // themselves. Yield under a flood and fairly poll both media directions.
@@ -433,23 +448,32 @@ impl Worker {
             tokio::select! {
                 _ = tokio::time::sleep_until(idle) => bail!("原生语音保活超时"),
                 packet = self.inbox.recv() => {
-                    if packet.from != hello.from { continue; }
                     if !admission.accept(packet.bytes.len()) {
                         self.stats.limited.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     // A lost Ready can be recovered by replaying exactly the already
                     // verified proof. Re-send cached ciphertext, never re-encrypt nonce 0.
-                    if packet.bytes == proof_packet && retries < 3 && tokio::time::Instant::now() < deadline {
+                    if packet.bytes == proof_packet && packet.from == peer && retries < 3 && tokio::time::Instant::now() < deadline {
                         retries += 1;
-                        self.send(hello.from, &ready).await?;
+                        self.send(peer, &ready).await?;
                         continue;
                     }
-                    let Ok(data) = cipher.open(&packet.bytes) else {
+                    let Ok((data, newest)) = cipher.open(&packet.bytes) else {
                         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     idle = tokio::time::Instant::now() + IDLE_LIMIT;
+                    if packet.from != peer {
+                        // Only a packet that passed AEAD and carries a strictly newer
+                        // sequence may move the peer, at most once per ROAM_INTERVAL.
+                        if !newest || !roam_allowed(last_roam, Instant::now()) {
+                            continue;
+                        }
+                        peer = packet.from;
+                        last_roam = Some(Instant::now());
+                        self.stats.roams.fetch_add(1, Ordering::Relaxed);
+                    }
                     match data.first().copied() {
                         Some(AUDIO) if (9..=8 + MAX_OPUS).contains(&data.len()) => {
                             if packet.at.elapsed() > MAX_PACKET_AGE {
@@ -460,6 +484,10 @@ impl Worker {
                                 || !self.owner.speak.load(Ordering::Acquire) { continue; }
                             let epoch = self.owner.transmission.load(Ordering::Acquire);
                             let codec = data[1];
+                            if codec != CODEC_OPUS {
+                                self.stats.codec_rejected.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                             let _ = self.media.send(Frame {
                                 slot: self.own.slot as usize,
                                 uid: self.own.uid.clone(),
@@ -478,7 +506,7 @@ impl Worker {
                         Some(PING) if data.len() == 9 => {
                             let mut reply = data;
                             reply[0] = PONG;
-                            self.send(hello.from, &cipher.seal(&reply)?).await?;
+                            self.send(peer, &cipher.seal(&reply)?).await?;
                         }
                         _ => {}
                     }
@@ -507,7 +535,7 @@ impl Worker {
                         app.queue_micros.fetch_add(age, Ordering::Relaxed);
                         app.queue_max_micros.fetch_max(age, Ordering::Relaxed);
                     }
-                    if self.send(hello.from, &sealed).await? {
+                    if self.send(peer, &sealed).await? {
                         self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -581,7 +609,7 @@ impl Cipher {
         result.extend_from_slice(&encrypted[..n]);
         Ok(result)
     }
-    fn open(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+    fn open(&mut self, packet: &[u8]) -> Result<(Vec<u8>, bool)> {
         if !(HEADER + 8 + 16..=MAX_DATAGRAM).contains(&packet.len())
             || packet[..4] != [b'Y', b'C', WIRE_VERSION, 2]
             || packet[4..HEADER] != *self.id.as_bytes()
@@ -592,13 +620,14 @@ impl Cipher {
         if !self.replay.accepts(nonce) {
             bail!("重复或过期语音包");
         }
+        let newest = self.replay.is_newest(nonce);
         let mut plain = [0; MAX_DATAGRAM];
         let n = self
             .state
             .read_message(nonce, &packet[HEADER + 8..], &mut plain)?;
         // A forged large nonce must never advance the receive window.
         self.replay.commit(nonce);
-        Ok(plain[..n].to_vec())
+        Ok((plain[..n].to_vec(), newest))
     }
 }
 
@@ -609,6 +638,9 @@ struct Replay {
     seen: [u64; 4],
 }
 impl Replay {
+    fn is_newest(&self, nonce: u64) -> bool {
+        self.latest.is_none_or(|last| nonce > last)
+    }
     fn accepts(&self, nonce: u64) -> bool {
         match self.latest {
             None => true,
@@ -638,6 +670,10 @@ impl Replay {
             }
         }
     }
+}
+
+fn roam_allowed(previous: Option<Instant>, now: Instant) -> bool {
+    previous.is_none_or(|last| now.saturating_duration_since(last) >= ROAM_INTERVAL)
 }
 
 /// Shift the window so that old bit `n` becomes bit `n + delta`; bit 0 is newest.
