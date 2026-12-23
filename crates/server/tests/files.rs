@@ -43,6 +43,7 @@ fn config(path: std::path::PathBuf, origin: String) -> Config {
         media_bind: "127.0.0.1".parse().unwrap(),
         media_public: None,
         media_port: 0,
+        control_timeout: std::time::Duration::from_secs(30),
     }
 }
 async fn value(response: Response) -> Value {

@@ -37,6 +37,11 @@ use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 mod native;
+mod observability;
+
+use observability::{
+    redact_addr, short_id, stats_line, CloseCause, ConnectionInfo, ErrorInfo, ServerStats,
+};
 
 #[derive(Clone)]
 struct Frame {
@@ -74,6 +79,10 @@ struct Session {
     transmission: Arc<AtomicU64>,
     muted: RwLock<HashSet<String>>,
     voice: Mutex<Option<native::NativeRun>>,
+    conn_id: u64,
+    peer: String,
+    opened: Instant,
+    close_cause: RwLock<Option<CloseCause>>,
 }
 struct FileScope {
     channel: CancellationToken,
@@ -115,6 +124,10 @@ pub struct App {
     queue_samples: AtomicU64,
     queue_micros: AtomicU64,
     queue_max_micros: AtomicU64,
+    next_conn_id: AtomicU64,
+    auth_failures: AtomicU64,
+    control_timeouts: AtomicU64,
+    udp_idle_timeouts: AtomicU64,
 }
 impl Session {
     fn can(&self, cap: crate::permissions::Capability, channel: &str) -> bool {
@@ -127,8 +140,18 @@ impl Session {
         }
     }
     fn end(&self, message: &str) {
+        self.mark_close(CloseCause::ServerEnd);
         *self.reason.write().unwrap() = message.into();
         self.cancel.cancel();
+    }
+    fn mark_close(&self, cause: CloseCause) {
+        let mut slot = self
+            .close_cause
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_none() {
+            *slot = Some(cause);
+        }
     }
     async fn stop_voice(&self) {
         // Invalidate queued media and pending handshakes before joining their owner.
@@ -179,6 +202,10 @@ impl App {
             queue_samples: AtomicU64::new(0),
             queue_micros: AtomicU64::new(0),
             queue_max_micros: AtomicU64::new(0),
+            next_conn_id: AtomicU64::new(1),
+            auth_failures: AtomicU64::new(0),
+            control_timeouts: AtomicU64::new(0),
+            udp_idle_timeouts: AtomicU64::new(0),
         }))
     }
     pub(crate) async fn attempt(&self, ip: IpAddr) -> bool {
@@ -714,7 +741,64 @@ pub async fn diagnostics(app: &Arc<App>) -> serde_json::Value {
     serde_json::json!({"members":sessions.len(),"voices":voices,"media":app.media.counters(),
         "broadcast_lagged":app.dropped_media.load(Ordering::Relaxed),"broadcast_queue_samples":samples,
         "broadcast_queue_mean_us":app.queue_micros.load(Ordering::Relaxed).checked_div(samples),
-        "broadcast_queue_max_us":if samples>0 {Some(app.queue_max_micros.load(Ordering::Relaxed))}else{None}})
+        "broadcast_queue_max_us":if samples>0 {Some(app.queue_max_micros.load(Ordering::Relaxed))}else{None},
+        "auth_failures":app.auth_failures.load(Ordering::Relaxed),
+        "control_timeouts":app.control_timeouts.load(Ordering::Relaxed),
+        "udp_idle_timeouts":app.udp_idle_timeouts.load(Ordering::Relaxed)})
+}
+
+async fn collect_stats(app: &Arc<App>) -> ServerStats {
+    let sessions: Vec<_> = app.hub.lock().await.sessions.values().cloned().collect();
+    let mut voices = 0;
+    for session in &sessions {
+        if let Ok(active) = session.voice.try_lock() {
+            if active
+                .as_ref()
+                .is_some_and(|run| !run.cancel.is_cancelled())
+            {
+                voices += 1;
+            }
+        }
+    }
+    let queue_samples = app.queue_samples.load(Ordering::Relaxed);
+    ServerStats {
+        online: sessions.len(),
+        voices,
+        media: app.media.media_counters(),
+        dropped_media: app.dropped_media.load(Ordering::Relaxed),
+        auth_failures: app.auth_failures.load(Ordering::Relaxed),
+        control_timeouts: app.control_timeouts.load(Ordering::Relaxed),
+        udp_idle_timeouts: app.udp_idle_timeouts.load(Ordering::Relaxed),
+        queue_samples,
+        queue_mean_us: app
+            .queue_micros
+            .load(Ordering::Relaxed)
+            .checked_div(queue_samples),
+        queue_max_us: (queue_samples > 0).then(|| app.queue_max_micros.load(Ordering::Relaxed)),
+    }
+}
+
+/// Spawn the INFO periodic stats line. The task exits when `app.shutdown`
+/// is cancelled; the first line is the startup baseline.
+pub fn spawn_stats_task(app: Arc<App>, interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = interval.max(Duration::from_millis(10));
+        let interval_ms = interval.as_millis() as u64;
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        let mut previous: Option<ServerStats> = None;
+        loop {
+            let current = collect_stats(&app).await;
+            let line = stats_line(interval_ms, &current, previous.as_ref());
+            tracing::info!(target: "ycall_server::stats", "{line}");
+            previous = Some(current);
+            tokio::select! {
+                _ = app.shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+        }
+    })
 }
 
 async fn upgrade(
@@ -742,8 +826,8 @@ async fn upgrade(
         .max_frame_size(70000)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            if let Err(error) = socket_session(app, socket).await {
-                tracing::debug!(%error,"Ycall control connection ended");
+            if socket_session(app, socket, peer).await.is_err() {
+                tracing::debug!("Ycall control connection ended with error");
             }
         })
 }
@@ -755,21 +839,34 @@ async fn send(socket: &mut WebSocket, event: &Event) -> Result<()> {
     .await??;
     Ok(())
 }
+enum Incoming {
+    Text(Utf8Bytes),
+    Closed { code: Option<u16> },
+    Binary,
+}
+
 async fn receive_text(
     socket: &mut (impl futures::Stream<Item = std::result::Result<Message, axum::Error>> + Unpin),
-) -> Result<Option<Utf8Bytes>> {
+) -> Result<Incoming, axum::Error> {
     loop {
         match socket.next().await.transpose()? {
-            Some(Message::Text(raw)) => return Ok(Some(raw)),
+            Some(Message::Text(raw)) => return Ok(Incoming::Text(raw)),
             // Axum answers Ping automatically. Keep transport control frames out
             // of the JSON protocol without restarting its authentication/idle timeout.
             Some(Message::Ping(_) | Message::Pong(_)) => {}
-            Some(Message::Close(_)) | None => return Ok(None),
-            Some(Message::Binary(_)) => bail!("控制连接只支持 JSON 文本"),
+            Some(Message::Close(frame)) => {
+                return Ok(Incoming::Closed {
+                    code: frame.map(|frame| frame.code),
+                });
+            }
+            None => return Ok(Incoming::Closed { code: None }),
+            Some(Message::Binary(_)) => return Ok(Incoming::Binary),
         }
     }
 }
-async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
+async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) -> Result<()> {
+    let conn_id = app.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let peer_text = redact_addr(peer);
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let nonce = STANDARD.encode(bytes);
@@ -790,7 +887,11 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
     )
     .await?;
     let result = async {
-        let raw = receive_text(&mut socket).await?.context("缺少身份认证")?;
+        let raw = match receive_text(&mut socket).await? {
+            Incoming::Text(raw) => raw,
+            Incoming::Closed { .. } => bail!("缺少身份认证"),
+            Incoming::Binary => bail!("控制连接只支持 JSON 文本"),
+        };
         let Command::Auth {
             version,
             audience,
@@ -837,6 +938,7 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
             &default_channel,
             hash,
             server_hash,
+            Some(ConnectionInfo::new(conn_id, peer)),
         )
         .await
     };
@@ -848,24 +950,52 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
                 Ok(Err(e)) => e.to_string(),
                 _ => "身份验证超时".into(),
             };
+            app.auth_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                conn = conn_id,
+                peer = %peer_text,
+                reason = %message,
+                "session_auth_failed"
+            );
             let _ = send(&mut socket, &Event::End { message }).await;
             return Ok(());
         }
     };
     let uid = session.member.read().unwrap().uid.clone();
+    {
+        let own = session.member.read().unwrap();
+        tracing::info!(
+            conn = session.conn_id,
+            uid = %short_id(&own.uid),
+            nickname = %own.nickname,
+            channel = %own.channel,
+            slot = own.slot,
+            peer = %session.peer,
+            "session_open"
+        );
+    }
     let (mut sink, mut stream) = socket.split();
-    let writer_cancel = session.cancel.clone();
-    let end_reason = session.reason.clone();
+    let writer_session = session.clone();
     let writer = tokio::spawn(async move {
         loop {
-            tokio::select! {biased; _=writer_cancel.cancelled()=>break,event=outgoing.recv()=>{
+            tokio::select! {biased; _=writer_session.cancel.cancelled()=>break,event=outgoing.recv()=>{
                 let Some(event)=event else{break;};let Ok(raw)=serde_json::to_string(&event) else{break;};
-                if !matches!(tokio::time::timeout(Duration::from_secs(5),sink.send(Message::Text(raw.into()))).await,Ok(Ok(()))){break;}
+                match tokio::time::timeout(Duration::from_secs(5),sink.send(Message::Text(raw.into()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        writer_session.mark_close(CloseCause::WriteError(ErrorInfo::from_error(&error)));
+                        break;
+                    }
+                    Err(_) => {
+                        writer_session.mark_close(CloseCause::WriteError(ErrorInfo::timeout()));
+                        break;
+                    }
+                }
             }}
         }
-        writer_cancel.cancel();
+        writer_session.cancel.cancel();
         let end = Event::End {
-            message: end_reason.read().unwrap().clone(),
+            message: writer_session.reason.read().unwrap().clone(),
         };
         if let Ok(raw) = serde_json::to_string(&end) {
             let _ =
@@ -909,10 +1039,33 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
     let mut voice_cancel = session.cancel.child_token();
     let mut budget = app.hub.lock().await.server.flood.commands_per_second;
     let mut window = Instant::now();
+    let control_timeout = app.config.control_timeout;
     loop {
-        let message = tokio::select! {_=session.cancel.cancelled()=>break,message=tokio::time::timeout(Duration::from_secs(45),receive_text(&mut stream))=>message};
-        let Ok(Ok(Some(raw))) = message else {
-            break;
+        let message = tokio::select! {
+            _ = session.cancel.cancelled() => break,
+            message = tokio::time::timeout(control_timeout, receive_text(&mut stream)) => message,
+        };
+        let raw = match message {
+            Ok(Ok(Incoming::Text(raw))) => raw,
+            Ok(Ok(Incoming::Closed { code })) => {
+                session.mark_close(CloseCause::PeerClose { code });
+                break;
+            }
+            Ok(Ok(Incoming::Binary)) => {
+                session.end("控制连接只支持 JSON 文本");
+                break;
+            }
+            Ok(Err(error)) => {
+                session.mark_close(CloseCause::IoError(ErrorInfo::from_error(&error)));
+                break;
+            }
+            Err(_) => {
+                app.control_timeouts.fetch_add(1, Ordering::Relaxed);
+                session.mark_close(CloseCause::ReadTimeout {
+                    timeout_ms: control_timeout.as_millis() as u64,
+                });
+                break;
+            }
         };
         if window.elapsed() >= Duration::from_secs(1) {
             budget = app.hub.lock().await.server.flood.commands_per_second;
@@ -954,6 +1107,11 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
         }
     }
     session.cancel.cancel();
+    if app.shutdown.is_cancelled() {
+        session.mark_close(CloseCause::Shutdown);
+    } else {
+        session.mark_close(CloseCause::ServerEnd);
+    }
     drop(commands);
     // Finish any already-authorized storage mutation before removing its runtime state.
     let _ = worker.await;
@@ -966,6 +1124,27 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket) -> Result<()> {
         notify(&hub);
     }
     let _ = writer.await;
+    let cause = session
+        .close_cause
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .unwrap_or(CloseCause::ServerEnd);
+    let reason = session
+        .reason
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    tracing::info!(
+        conn = session.conn_id,
+        uid = %short_id(&uid),
+        duration_ms = session.opened.elapsed().as_millis() as u64,
+        cause = %cause.code(),
+        detail = %cause.detail(),
+        reason = %reason,
+        peer = %session.peer,
+        "control_close"
+    );
     Ok(())
 }
 async fn check_channel_password(
@@ -992,7 +1171,9 @@ async fn admit(
     channel: &str,
     channel_hash: Option<String>,
     server_hash: Option<String>,
+    connection: Option<ConnectionInfo>,
 ) -> Result<(Arc<Session>, mpsc::Receiver<Event>)> {
+    let connection = connection.unwrap_or_else(ConnectionInfo::anonymous);
     let mut hub = app.hub.lock().await;
     if hub.sessions.len() >= hub.server.max_members as usize {
         bail!("服务器人数已达上限（{} 人）", hub.server.max_members);
@@ -1064,6 +1245,10 @@ async fn admit(
         transmission: Arc::new(AtomicU64::new(0)),
         muted: RwLock::new(HashSet::new()),
         voice: Mutex::new(None),
+        conn_id: connection.conn_id,
+        peer: connection.peer,
+        opened: connection.opened,
+        close_cause: RwLock::new(None),
     });
     hub.sessions.insert(uid.clone(), session.clone());
     session.emit(Event::Welcome {
@@ -1710,6 +1895,7 @@ mod tests {
             media_bind: "127.0.0.1".parse().unwrap(),
             media_public: None,
             media_port: 0,
+            control_timeout: Duration::from_secs(30),
         };
         (temp, App::new(config, store).await.unwrap(), public)
     }
@@ -1797,6 +1983,7 @@ mod tests {
             "lobby",
             None,
             verified,
+            None,
         )
         .await;
         assert!(result
@@ -1823,11 +2010,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            admit(&app, "pending".into(), identity.uid, "lobby", hash, None)
-                .await
-                .is_err()
-        );
+        assert!(admit(
+            &app,
+            "pending".into(),
+            identity.uid,
+            "lobby",
+            hash,
+            None,
+            None
+        )
+        .await
+        .is_err());
         assert!(app.hub.lock().await.sessions.is_empty());
         app.drain().await.unwrap();
     }
@@ -1855,11 +2048,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            admit(&app, "pending".into(), identity.uid, "lobby", None, None)
-                .await
-                .is_err()
-        );
+        assert!(admit(
+            &app,
+            "pending".into(),
+            identity.uid,
+            "lobby",
+            None,
+            None,
+            None
+        )
+        .await
+        .is_err());
         assert!(app.hub.lock().await.sessions.is_empty());
         app.drain().await.unwrap();
     }
@@ -1873,9 +2072,17 @@ mod tests {
             .await
             .unwrap();
         let uid = authenticated.uid.clone();
-        let (old, _old_events) = admit(&app, "old".into(), authenticated.uid, "lobby", None, None)
-            .await
-            .unwrap();
+        let (old, _old_events) = admit(
+            &app,
+            "old".into(),
+            authenticated.uid,
+            "lobby",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let pending = app.store.authenticate(public, String::new()).await.unwrap();
         // Assign an explicit empty group instead of the Guest fallback; direct
         // false values cannot deny capabilities granted by an effective group.
@@ -1909,10 +2116,17 @@ mod tests {
             .unwrap();
         old.cancel.cancel();
         app.hub.lock().await.sessions.remove(&uid);
-        let (current, mut events) =
-            admit(&app, "reconnected".into(), pending.uid, "lobby", None, None)
-                .await
-                .unwrap();
+        let (current, mut events) = admit(
+            &app,
+            "reconnected".into(),
+            pending.uid,
+            "lobby",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(current.member.read().unwrap().permissions, permissions);
         assert!(!current.speak.load(Ordering::Acquire));
         let Some(Event::Welcome { snapshot, .. }) = events.recv().await else {
@@ -1947,9 +2161,17 @@ mod tests {
             .await
             .unwrap();
         let uid = authenticated.uid.clone();
-        let (old, _events) = admit(&app, "old".into(), authenticated.uid, "lobby", None, None)
-            .await
-            .unwrap();
+        let (old, _events) = admit(
+            &app,
+            "old".into(),
+            authenticated.uid,
+            "lobby",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let pending = app.store.authenticate(public, String::new()).await.unwrap();
         manage(
             &app,
@@ -1963,9 +2185,17 @@ mod tests {
         assert!(old.cancel.is_cancelled());
         app.hub.lock().await.sessions.remove(&uid);
         assert!(
-            admit(&app, "reconnected".into(), pending.uid, "lobby", None, None)
-                .await
-                .is_err(),
+            admit(
+                &app,
+                "reconnected".into(),
+                pending.uid,
+                "lobby",
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err(),
             "a stale authentication snapshot bypassed the ban"
         );
         assert!(app.hub.lock().await.sessions.is_empty());
@@ -1979,9 +2209,17 @@ mod tests {
         let pending = app.store.authenticate(public, String::new()).await.unwrap();
         app.drain().await.unwrap();
         assert!(
-            admit(&app, "too late".into(), pending.uid, "lobby", None, None)
-                .await
-                .is_err(),
+            admit(
+                &app,
+                "too late".into(),
+                pending.uid,
+                "lobby",
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err(),
             "a member was admitted after drain completed"
         );
         assert!(app.hub.lock().await.sessions.is_empty());
@@ -1991,7 +2229,7 @@ mod tests {
     async fn pending_voice_cannot_survive_move_away_and_back_or_channel_revocation() {
         let (_temp, app, public) = admission_fixture().await;
         let uid = crate::identity::key(&public).unwrap().0;
-        let (session, _) = admit(&app, "pending".into(), uid, "lobby", None, None)
+        let (session, _) = admit(&app, "pending".into(), uid, "lobby", None, None, None)
             .await
             .unwrap();
         let before = session.transmission.load(Ordering::Acquire);

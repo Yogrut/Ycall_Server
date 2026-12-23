@@ -235,3 +235,16 @@ Remove-Item Env:YCALL_LOAD_SECONDS, Env:YCALL_LOAD_REPORT
 同日网页停止补充：WS 命令串行执行时，等待 DTLS 的音轨确认仍会挡住后续 `voice_stop`，真实 WS 回归修复前超过 2 秒上限。现在请求标识在入口统一校验；停止成功入队后取消此前语音代次，清理和响应仍按序执行，随后收到的启动使用新的取消令牌。回归证明旧确认/此前排队启动退出、控制连接可继续使用、立即重新启动可接收真实 DTLS-SRTP 载荷、旧确认不会影响新代次；前端模拟测试证明迟到的旧确认失败不会关闭新通话。未修改音频参数或前端生产代码。
 
 本轮 23 项正常通信 Rust 测试、62 项前端测试、Clippy/Rustfmt/修改文件 Prettier 通过；10 秒 Release 的 20 连接/4 路发送冒烟，76 路各 499 包，共 37924 包，测试接收队列无丢弃且退出清理通过。测量前后未确认队列丢弃均为 4、UDP 丢弃合计均为 20，其他丢弃计数也无新增；这些暖机计数不等同网络丢包。证据为 `target/ycall-queued-stop-1018-before.log`、`-after.log`、`-tests.log`、`-web-tests.log`、`-clippy.log`、`-load.json/.log`。仍仅为 Windows 本机协议/合成载荷验证；新版双设备/弱网、手机、真实多人/1h/8h、Linux/Docker/NAT/SIGTERM 继续待实机验收，文件和共享后置，现有账户、书签、身份及运行数据保留。
+
+
+## 6a S1：服务端会话日志 / 30 s 统计 / 地址脱敏
+
+本阶段只增加可观测性，不改认证协议、重复登录规则或重连接管（接管在后续 S2）。
+
+- **控制连接 INFO 日志**：`session_open`（`conn`, `uid` 前 8 位, `nickname`, `channel`, `slot`, `peer`）、`session_auth_failed`（`peer`, `reason`）、`control_close`（`conn`, `uid`, `duration_ms`, `cause`, `detail`, `reason`, `peer`）。`cause` 取值：`peer_close`（正常 Close/EOF，detail 带 close_code）、`io_error`（detail 带 ErrorKind/OS 错误码，如 10054）、`read_timeout`、`write_error`、`replaced`（S2 保留）、`server_end`、`shutdown`。
+- **语音 INFO 日志**：`voice_start`、`voice_ready`、`voice_roam`（脱敏 old/new peer）、`voice_idle_timeout`（30 s UDP 无有效包）、`voice_close`（`cause`：`voice_stop`/`control_closed`/`shutdown`/`ended`）。`stats` 计数中的 `expired`/`roams`/`codec_rejected` 仍来自原有 NativeUdp 计数器。
+- **周期统计**：`server stats interval_ms=... online=... voices=... forwarded_delta/total expired_delta/total roams_delta/total codec_rejected_delta/total ...`（另含 `rejected`/`limited`/`oversized`/`queue_drops`/`send_timeouts`/`peer_errors`/`auth_failures`/`control_timeouts`/`udp_idle_timeouts`/`broadcast_lagged` 等）；启动先打一行基线，之后按间隔输出，退出时停止。
+- **配置**：`YCALL_CONTROL_TIMEOUT_MS`（默认 30000；100..=600000）控制已认证控制连接的读超时；`YCALL_STATS_INTERVAL_MS`（默认 30000；`0` 关闭周期统计；10..=3600000）。见 `.env.example`。
+- **脱敏**：客户端地址统一为 IPv4 `/16` 前缀 + 端口（`a.b.*.*:port`）或 IPv6 `/32` + 端口；UID 只打前 8 位；不记录密码、频道密码、签名、公钥、文件 session token、权限码或完整错误字符串（只记 ErrorKind/OS 错误码）。启动监听日志只打端口，不打印服务器监听/公网地址。
+- **测试**：`cargo test --offline` 覆盖 `observability` 单测（脱敏/关闭原因/统计 delta）、控制读超时日志、正常 peer close 日志、认证失败不泄密、周期统计任务日志；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`。
+- 该分支尚未实现 S2（`reconnect=true` 同 UID 接管/频道继承）；控制读超时从 45 s 降为默认 30 s，可用上述环境变量回退。

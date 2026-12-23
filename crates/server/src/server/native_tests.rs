@@ -3,6 +3,43 @@ use crate::permissions::{GroupInput, GroupKind};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use tokio::task::JoinSet;
 
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter(self.0.clone())
+    }
+}
+static LOGS: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
+fn logs() -> &'static LogBuffer {
+    LOGS.get_or_init(|| {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buffer
+    })
+}
+
 async fn event(events: &mut mpsc::Receiver<Event>, kind: &str) -> Event {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -59,6 +96,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<App>) {
             media_bind: "127.0.0.1".parse().unwrap(),
             media_public: None,
             media_port: 0,
+            control_timeout: Duration::from_secs(30),
         },
         store,
     )
@@ -77,7 +115,7 @@ async fn member(app: &Arc<App>) -> (SigningKey, Arc<Session>, mpsc::Receiver<Eve
         .unwrap()
         .uid;
     let channel = app.store.default_channel().await.unwrap();
-    let (session, events) = admit(app, "native test".into(), uid, &channel, None, None)
+    let (session, events) = admit(app, "native test".into(), uid, &channel, None, None, None)
         .await
         .unwrap();
     (key, session, events)
@@ -766,6 +804,7 @@ async fn native_drops_unknown_codec_ids() {
 
 #[tokio::test]
 async fn native_roams_only_for_authenticated_newer_packets_and_limits_updates() {
+    let captured = logs();
     let (_temp, app) = fixture().await;
     let (a_key, a, mut a_events) = member(&app).await;
     let (b_key, b, mut b_events) = member(&app).await;
@@ -838,6 +877,63 @@ async fn native_roams_only_for_authenticated_newer_packets_and_limits_updates() 
     let raw = receive(&sender.socket).await;
     assert_eq!(sender.cipher.open(&raw).unwrap().0[0], PONG);
     cleanup(app).await;
+    let captured = captured.text();
+    assert!(
+        captured.contains("voice_start"),
+        "missing voice_start log: {captured}"
+    );
+    assert!(
+        captured.contains("voice_ready"),
+        "missing voice_ready log: {captured}"
+    );
+    assert!(
+        captured.contains("voice_roam"),
+        "missing voice_roam log: {captured}"
+    );
+    assert!(
+        captured.contains("old_peer=127.0.*.*:") && captured.contains("new_peer=127.0.*.*:"),
+        "roam peers must be redacted: {captured}"
+    );
+    assert!(
+        captured.contains("voice_close") && captured.contains("cause=voice_stop"),
+        "missing voice_close/voice_stop log: {captured}"
+    );
+    assert!(
+        !captured.contains("127.0.0.1"),
+        "full peer/server address leaked into voice logs: {captured}"
+    );
+}
+
+#[tokio::test]
+async fn native_udp_idle_timeout_is_counted_and_logged() {
+    let captured = logs();
+    let (_temp, app) = fixture().await;
+    let (a_key, a, mut a_events) = member(&app).await;
+    let _client = Client::connect(&app, &a, &mut a_events, &a_key).await;
+    // No valid authenticated datagram for IDLE_LIMIT (30 s).
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let state = event(&mut a_events, "voice_state").await;
+    assert!(
+        matches!(&state, Event::VoiceState { state, .. } if state == "failed"),
+        "idle voice worker must fail: {state:?}"
+    );
+    assert_eq!(app.udp_idle_timeouts.load(Ordering::Relaxed), 1);
+    tokio::time::resume();
+    cleanup(app).await;
+    let captured = captured.text();
+    assert!(
+        captured.contains("voice_idle_timeout"),
+        "missing voice_idle_timeout log: {captured}"
+    );
+    assert!(
+        captured.contains("idle_ms=30000"),
+        "missing idle timeout detail: {captured}"
+    );
+    assert!(
+        !captured.contains("127.0.0.1"),
+        "full peer/server address leaked into voice logs: {captured}"
+    );
 }
 
 #[test]

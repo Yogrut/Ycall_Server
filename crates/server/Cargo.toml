@@ -31,10 +31,9 @@ snow = { version = "=0.10.0", default-features = false, features = ["use-curve25
 zeroize = "1"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 tokio-tungstenite = "0.29"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json"] }
-

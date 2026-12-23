@@ -125,13 +125,16 @@ impl Fixture {
         let address = tokio::time::timeout(Duration::from_secs(15), async {
             while let Some(line) = lines.next_line().await.unwrap() {
                 if line.contains("Ycall communication listener ready") {
-                    return line
-                        .split("address=")
+                    let port = line
+                        .split("port=")
                         .nth(1)
                         .unwrap()
-                        .trim()
-                        .parse::<SocketAddr>()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<u16>()
                         .unwrap();
+                    return SocketAddr::from(([127, 0, 0, 1], port));
                 }
             }
             let mut error = String::new();

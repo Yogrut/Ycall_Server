@@ -1,6 +1,7 @@
 //! Native UDP owns only encrypted media transport. Control Session owns its
 //! lifetime and permissions; Room owns fan-out. No worker takes the Hub lock,
 //! because moves/revocations stop and join workers while holding that lock.
+use super::observability::{redact_addr, short_id, MediaCounters};
 use super::*;
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use std::sync::{Mutex as StdMutex, Weak};
@@ -116,6 +117,20 @@ impl NativeUdp {
             "codec_rejected": self.stats.codec_rejected.load(Ordering::Relaxed),
         })
     }
+    pub(super) fn media_counters(&self) -> MediaCounters {
+        MediaCounters {
+            queue_drops: self.stats.queue_drops.load(Ordering::Relaxed),
+            expired: self.stats.expired.load(Ordering::Relaxed),
+            limited: self.stats.limited.load(Ordering::Relaxed),
+            rejected: self.stats.rejected.load(Ordering::Relaxed),
+            oversized: self.stats.oversized.load(Ordering::Relaxed),
+            forwarded: self.stats.forwarded.load(Ordering::Relaxed),
+            send_timeouts: self.stats.send_timeouts.load(Ordering::Relaxed),
+            peer_errors: self.stats.peer_errors.load(Ordering::Relaxed),
+            roams: self.stats.roams.load(Ordering::Relaxed),
+            codec_rejected: self.stats.codec_rejected.load(Ordering::Relaxed),
+        }
+    }
     pub(super) async fn bind(bind: SocketAddr, public: Option<IpAddr>) -> Result<Self> {
         if bind.ip().is_unspecified() && public.is_none() {
             bail!("原生语音监听任意地址时须配置 YCALL_PUBLIC_IP");
@@ -184,7 +199,7 @@ impl NativeUdp {
             }
             stopped.cancel();
         });
-        tracing::info!(%address, "Ycall native UDP listener ready");
+        tracing::info!(port = address.port(), "Ycall native UDP listener ready");
         Ok(Self {
             socket,
             address,
@@ -303,18 +318,37 @@ pub(super) async fn start(
     };
     let job = tokio::spawn(async move {
         let _route = route;
-        let result = tokio::select! {
+        let (result, close_cause) = tokio::select! {
             biased;
-            _ = transport.cancel.cancelled() => Ok(()),
-            _ = transport.owner.cancel.cancelled() => Ok(()),
-            _ = transport.endpoint_cancel.cancelled() => Ok(()),
-            result = transport.run(handshake) => result,
+            _ = transport.cancel.cancelled() => (Ok(()), "voice_stop"),
+            _ = transport.owner.cancel.cancelled() => (Ok(()), "control_closed"),
+            _ = transport.endpoint_cancel.cancelled() => (Ok(()), "shutdown"),
+            result = transport.run(handshake) => (result, "ended"),
         };
         transport.cancel.cancel();
         transport.owner.send.store(false, Ordering::Release);
+        let conn = transport.owner.conn_id;
+        let uid = short_id(&transport.own.uid);
+        let voice = short_id(&id.to_string());
+        match &result {
+            Ok(()) => tracing::info!(
+                conn = conn,
+                uid = %uid,
+                voice = %voice,
+                cause = %close_cause,
+                "voice_close"
+            ),
+            Err(error) => tracing::info!(
+                conn = conn,
+                uid = %uid,
+                voice = %voice,
+                cause = %close_cause,
+                error = %error,
+                "voice_close"
+            ),
+        }
         // No Hub lock here: the caller may be joining this task under that lock.
-        if let Err(error) = result {
-            tracing::debug!(%error, "native media stopped");
+        if result.is_err() {
             transport.owner.emit(Event::VoiceState {
                 voice: id.to_string(),
                 state: "failed".into(),
@@ -331,6 +365,17 @@ pub(super) async fn start(
         cancel,
         job,
     });
+    {
+        let own = owner.member.read().unwrap();
+        tracing::info!(
+            conn = owner.conn_id,
+            uid = %short_id(&own.uid),
+            voice = %short_id(&id.to_string()),
+            channel = %own.channel,
+            peer = %owner.peer,
+            "voice_start"
+        );
+    }
     owner.emit(Event::VoiceEndpoint {
         request,
         voice: id.to_string(),
@@ -438,6 +483,13 @@ impl Worker {
             voice: self.id.to_string(),
             state: "connected".into(),
         });
+        tracing::info!(
+            conn = self.owner.conn_id,
+            uid = %short_id(&self.own.uid),
+            voice = %short_id(&self.id.to_string()),
+            peer = %redact_addr(peer),
+            "voice_ready"
+        );
         let mut down = self.down.resubscribe();
         let mut idle = tokio::time::Instant::now() + IDLE_LIMIT;
         let mut admission = Admission::default();
@@ -447,7 +499,19 @@ impl Worker {
             // themselves. Yield under a flood and fairly poll both media directions.
             tokio::task::consume_budget().await;
             tokio::select! {
-                _ = tokio::time::sleep_until(idle) => bail!("原生语音保活超时"),
+                _ = tokio::time::sleep_until(idle) => {
+                    if let Some(app) = self.app.upgrade() {
+                        app.udp_idle_timeouts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tracing::info!(
+                        conn = self.owner.conn_id,
+                        uid = %short_id(&self.own.uid),
+                        voice = %short_id(&self.id.to_string()),
+                        idle_ms = IDLE_LIMIT.as_millis() as u64,
+                        "voice_idle_timeout"
+                    );
+                    bail!("原生语音保活超时");
+                },
                 packet = self.inbox.recv() => {
                     if !admission.accept(packet.bytes.len()) {
                         self.stats.limited.fetch_add(1, Ordering::Relaxed);
@@ -471,9 +535,19 @@ impl Worker {
                         if !newest || !roam_allowed(last_roam, Instant::now()) {
                             continue;
                         }
+                        let old_peer = redact_addr(peer);
+                        let new_peer = redact_addr(packet.from);
                         peer = packet.from;
                         last_roam = Some(Instant::now());
                         self.stats.roams.fetch_add(1, Ordering::Relaxed);
+                        tracing::info!(
+                            conn = self.owner.conn_id,
+                            uid = %short_id(&self.own.uid),
+                            voice = %short_id(&self.id.to_string()),
+                            old_peer = %old_peer,
+                            new_peer = %new_peer,
+                            "voice_roam"
+                        );
                     }
                     match data.first().copied() {
                         Some(AUDIO) if (9..=8 + MAX_OPUS).contains(&data.len()) => {

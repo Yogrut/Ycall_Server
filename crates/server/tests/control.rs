@@ -13,7 +13,7 @@ use ycall_server::{
     config::Config,
     identity,
     protocol::{Command, Event, Permissions},
-    server::{router, App},
+    server::{diagnostics, router, spawn_stats_task, App},
     store::{AdminActor, Store},
 };
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -170,6 +170,279 @@ async fn group_assignment_and_revocation_push_live_access_without_reconnecting()
     let _ = member.close(None).await;
     app.drain().await.unwrap();
     task.await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter(self.0.clone())
+    }
+}
+static LOGS: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
+/// Process-wide capture. Every test runs on its own Tokio runtime; a
+/// thread-local subscriber would miss events emitted by worker threads.
+fn logs() -> &'static LogBuffer {
+    LOGS.get_or_init(|| {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buffer
+    })
+}
+
+async fn shutdown(
+    app: &Arc<App>,
+    server_task: tokio::task::JoinHandle<()>,
+    extra: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(extra) = extra {
+        extra.abort();
+        let _ = extra.await;
+    }
+    app.shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), app.drain()).await;
+    server_task.abort();
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn control_read_timeout_is_logged_as_read_timeout_without_full_addresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("timeout.sqlite3")).unwrap();
+    let (key, public) = key();
+    store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    let buffer = logs();
+    let (app, url, server_task) = start_with(store, Duration::from_millis(150)).await;
+
+    let (mut ws, welcome) = login(&url, &key, &public, "").await;
+    assert!(matches!(welcome, Event::Welcome { .. }));
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        until(&mut ws, |event| matches!(event, Event::End { .. })),
+    )
+    .await
+    .expect("control read timeout must close the session");
+    assert!(matches!(next, Event::End { .. }));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let diagnostics = diagnostics(&app).await;
+        if diagnostics["control_timeouts"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "control timeout was not counted: {diagnostics}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Allow the writer to finish and the final control_close line to flush.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let logs = buffer.text();
+    assert!(
+        logs.contains("session_open"),
+        "missing session_open: {logs}"
+    );
+    assert!(
+        logs.contains("control_close"),
+        "missing control_close: {logs}"
+    );
+    assert!(
+        logs.contains("cause=read_timeout"),
+        "missing timeout cause: {logs}"
+    );
+    assert!(
+        logs.contains("detail=timeout_ms=150"),
+        "missing configured timeout detail: {logs}"
+    );
+    assert!(
+        logs.contains("peer=127.0.*.*:"),
+        "peer must be redacted to a prefix and port: {logs}"
+    );
+    assert!(
+        !logs.contains("127.0.0.1"),
+        "full peer/server address leaked into logs: {logs}"
+    );
+    shutdown(&app, server_task, None).await;
+}
+
+#[tokio::test]
+async fn normal_peer_close_is_logged_as_peer_close_with_redacted_peer() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("peer-close.sqlite3")).unwrap();
+    let (key, public) = key();
+    store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    let buffer = logs();
+    let (app, url, server_task) = start(store).await;
+
+    let (mut ws, welcome) = login(&url, &key, &public, "").await;
+    assert!(matches!(welcome, Event::Welcome { .. }));
+    ws.close(None).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if diagnostics(&app).await["members"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let logs = buffer.text();
+    assert!(
+        logs.contains("session_open"),
+        "missing session_open: {logs}"
+    );
+    assert!(
+        logs.contains("control_close"),
+        "missing control_close: {logs}"
+    );
+    assert!(
+        logs.contains("cause=peer_close"),
+        "normal close must be peer_close: {logs}"
+    );
+    assert!(
+        logs.contains("peer=127.0.*.*:"),
+        "missing redacted peer: {logs}"
+    );
+    assert!(
+        !logs.contains("127.0.0.1"),
+        "full peer/server address leaked into logs: {logs}"
+    );
+    shutdown(&app, server_task, None).await;
+}
+
+#[tokio::test]
+async fn periodic_stats_task_logs_required_counters_without_addresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("stats.sqlite3")).unwrap();
+    let (app, _url, server_task) = start(store).await;
+    let buffer = logs();
+    let stats_task = spawn_stats_task(app.clone(), Duration::from_millis(60));
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let logs = buffer.text();
+    stats_task.abort();
+    let _ = stats_task.await;
+
+    assert!(
+        logs.contains("server stats interval_ms=60"),
+        "missing periodic stats line: {logs}"
+    );
+    for required in [
+        "online=",
+        "voices=",
+        "forwarded_delta=",
+        "forwarded_total=",
+        "expired_delta=",
+        "expired_total=",
+        "roams_delta=",
+        "roams_total=",
+        "codec_rejected_delta=",
+        "codec_rejected_total=",
+        "control_timeouts_delta=",
+        "udp_idle_timeouts_delta=",
+        "auth_failures_delta=",
+    ] {
+        assert!(logs.contains(required), "stats missing {required}: {logs}");
+    }
+    assert!(
+        !logs.contains("127.0.0.1"),
+        "full peer/server address leaked into stats logs: {logs}"
+    );
+    shutdown(&app, server_task, None).await;
+}
+
+#[tokio::test]
+async fn failed_authentication_is_logged_without_credentials_or_full_addresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("auth-fail.sqlite3")).unwrap();
+    let (_key, public) = key();
+    store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    let (other_key, _other_public) = key();
+    let buffer = logs();
+    let (app, url, server_task) = start(store).await;
+
+    // Sign the challenge with a different identity key than the claimed public key.
+    let audience = url
+        .trim_end_matches("/api/ycall/ws")
+        .replacen("ws://", "http://", 1);
+    let (mut ws, event) = login_credentials(
+        &url,
+        &other_key,
+        &public,
+        "SuperSecret-Test-123",
+        &audience,
+        "",
+    )
+    .await;
+    assert!(matches!(event, Event::End { .. }));
+    let _ = ws.close(None).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if diagnostics(&app).await["auth_failures"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "auth failure not counted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let logs = buffer.text();
+    assert!(
+        logs.contains("session_auth_failed"),
+        "missing auth failure event: {logs}"
+    );
+    assert!(
+        logs.contains("peer=127.0.*.*:"),
+        "missing redacted auth-failure peer: {logs}"
+    );
+    assert!(
+        !logs.contains(&public),
+        "public key must not be logged: {logs}"
+    );
+    assert!(
+        !logs.contains("127.0.0.1"),
+        "full peer/server address leaked into logs: {logs}"
+    );
+    assert!(
+        !logs.contains("SuperSecret-Test-123"),
+        "auth-failure log must not include the supplied password: {logs}"
+    );
+    shutdown(&app, server_task, None).await;
 }
 
 #[tokio::test]
@@ -1370,6 +1643,12 @@ async fn login_credentials(
     (ws, event)
 }
 async fn start(store: Store) -> (Arc<App>, String, tokio::task::JoinHandle<()>) {
+    start_with(store, Duration::from_secs(30)).await
+}
+async fn start_with(
+    store: Store,
+    control_timeout: Duration,
+) -> (Arc<App>, String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         bind: listener.local_addr().unwrap(),
@@ -1379,6 +1658,7 @@ async fn start(store: Store) -> (Arc<App>, String, tokio::task::JoinHandle<()>) 
         media_bind: "127.0.0.1".parse().unwrap(),
         media_public: None,
         media_port: 0,
+        control_timeout,
     };
     let app = App::new(config, store).await.unwrap();
     let url = format!("ws://{}/api/ycall/ws", listener.local_addr().unwrap());

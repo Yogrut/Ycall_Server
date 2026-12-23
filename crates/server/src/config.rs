@@ -2,7 +2,15 @@ use anyhow::{bail, Context, Result};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
+
+pub const DEFAULT_CONTROL_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_STATS_INTERVAL_MS: u64 = 30_000;
+const MIN_CONTROL_TIMEOUT_MS: u64 = 100;
+const MAX_CONTROL_TIMEOUT_MS: u64 = 600_000;
+const MIN_STATS_INTERVAL_MS: u64 = 10;
+const MAX_STATS_INTERVAL_MS: u64 = 3_600_000;
 pub struct Config {
     pub bind: SocketAddr,
     pub database: PathBuf,
@@ -11,6 +19,8 @@ pub struct Config {
     pub media_bind: IpAddr,
     pub media_public: Option<IpAddr>,
     pub media_port: u16,
+    /// Read timeout for an authenticated control WebSocket (default 30 s).
+    pub control_timeout: Duration,
 }
 impl Config {
     pub fn load() -> Result<Self> {
@@ -38,6 +48,7 @@ impl Config {
         {
             tracing::warn!("YCALL_ADMIN_* 已退役并忽略；业务管理通过客户端，本机运维使用 CLI，不再监听通信网页后台");
         }
+        let control_timeout = control_timeout_from_env()?;
         Ok(Self {
             bind: value("YCALL_BIND", "127.0.0.1:3040").parse()?,
             database: value("YCALL_DATABASE", "data/ycall.sqlite3").into(),
@@ -50,8 +61,47 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?,
             media_port,
+            control_timeout,
         })
     }
+}
+
+fn env_millis(key: &str, default_ms: u64) -> Result<u64> {
+    let Some(raw) = std::env::var_os(key) else {
+        return Ok(default_ms);
+    };
+    let raw = raw
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{key} 不是有效的 UTF-8 整数"))?;
+    let value = raw
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("{key} 需为非负整数毫秒（当前 {raw:?}）"))?;
+    Ok(value)
+}
+
+pub fn control_timeout_from_env() -> Result<Duration> {
+    let ms = env_millis("YCALL_CONTROL_TIMEOUT_MS", DEFAULT_CONTROL_TIMEOUT_MS)?;
+    if !(MIN_CONTROL_TIMEOUT_MS..=MAX_CONTROL_TIMEOUT_MS).contains(&ms) {
+        bail!(
+            "YCALL_CONTROL_TIMEOUT_MS 需在 {MIN_CONTROL_TIMEOUT_MS}..={MAX_CONTROL_TIMEOUT_MS} 之间（当前 {ms}）"
+        );
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+/// `YCALL_STATS_INTERVAL_MS`: default 30 s; `0` disables the periodic line.
+pub fn stats_interval_from_env() -> Result<Option<Duration>> {
+    let ms = env_millis("YCALL_STATS_INTERVAL_MS", DEFAULT_STATS_INTERVAL_MS)?;
+    if ms == 0 {
+        return Ok(None);
+    }
+    if !(MIN_STATS_INTERVAL_MS..=MAX_STATS_INTERVAL_MS).contains(&ms) {
+        bail!(
+            "YCALL_STATS_INTERVAL_MS 需为 0（关闭）或 {MIN_STATS_INTERVAL_MS}..={MAX_STATS_INTERVAL_MS}（当前 {ms}）"
+        );
+    }
+    Ok(Some(Duration::from_millis(ms)))
 }
 fn origins_list(value: &str) -> Result<Vec<String>> {
     let values: Vec<String> = value

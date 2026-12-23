@@ -121,9 +121,10 @@ async fn main() -> Result<()> {
     if std::env::var_os("YCALL_WEB_ENABLED").is_some() {
         tracing::warn!("YCALL_WEB_ENABLED 已移除并忽略；通信进程不加载账号服务，请独立运行 Ycall ID（ycall-web）");
     }
+    let stats_interval = ycall_server::config::stats_interval_from_env()?;
     let control = tokio::net::TcpListener::bind(config.bind)
         .await
-        .with_context(|| format!("通信 TCP 监听失败：{}", config.bind))?;
+        .with_context(|| format!("通信 TCP 监听失败（端口 {}）", config.bind.port()))?;
     let app = App::new(config, store).await?;
     // Do not consume the first-start issuance before media/files initialization succeeds.
     if let Some(code) = app.store.bootstrap_privilege_code().await? {
@@ -131,7 +132,12 @@ async fn main() -> Result<()> {
     }
     let routes = router(app.clone());
     let mut services = tokio::task::JoinSet::new();
-    tracing::info!(address=%control.local_addr()?,"Ycall communication listener ready");
+    let stats_task = stats_interval
+        .map(|interval| ycall_server::server::spawn_stats_task(app.clone(), interval));
+    tracing::info!(
+        port = control.local_addr()?.port(),
+        "Ycall communication listener ready"
+    );
     let token = app.shutdown.clone();
     services.spawn(
         axum::serve(
@@ -154,6 +160,9 @@ async fn main() -> Result<()> {
     // Still give listeners their existing shutdown window if session cleanup failed.
     drained?;
     stopped??;
+    if let Some(task) = stats_task {
+        let _ = task.await;
+    }
     if let Some(result) = first {
         result??;
     }
