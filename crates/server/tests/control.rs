@@ -855,6 +855,7 @@ async fn websocket_control_frames_preserve_authentication() {
                 signature: STANDARD.encode(signature.to_bytes()),
                 nickname: "heartbeat-test".into(),
                 password: String::new(),
+                reconnect: false,
             })
             .unwrap()
             .into(),
@@ -1633,6 +1634,7 @@ async fn login_credentials(
             signature: STANDARD.encode(signature.to_bytes()),
             nickname: "同名用户".into(),
             password: password.into(),
+            reconnect: false,
         })
         .unwrap()
         .into(),
@@ -1642,6 +1644,51 @@ async fn login_credentials(
     let event = event(&mut ws).await;
     (ws, event)
 }
+
+/// Auth with the S2 explicit reconnect flag (Challenge capability asserted).
+async fn login_takeover(
+    url: &str,
+    key: &SigningKey,
+    public: &str,
+    password: &str,
+    nickname: &str,
+    channel_password: &str,
+) -> (Socket, Event) {
+    let audience = url
+        .trim_end_matches("/api/ycall/ws")
+        .replacen("ws://", "http://", 1);
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    let Event::Challenge {
+        server,
+        nonce,
+        reconnect,
+        ..
+    } = event(&mut ws).await
+    else {
+        panic!("missing challenge")
+    };
+    assert!(reconnect, "S2 Challenge must advertise reconnect takeover");
+    let signature: Signature = key.sign(identity::challenge(&server, &nonce, &audience).as_bytes());
+    ws.send(Message::Text(
+        serde_json::to_string(&Command::Auth {
+            channel_password: channel_password.into(),
+            version: 1,
+            audience,
+            public_key: public.into(),
+            signature: STANDARD.encode(signature.to_bytes()),
+            nickname: nickname.into(),
+            password: password.into(),
+            reconnect: true,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let event = event(&mut ws).await;
+    (ws, event)
+}
+
 async fn start(store: Store) -> (Arc<App>, String, tokio::task::JoinHandle<()>) {
     start_with(store, Duration::from_secs(30)).await
 }
@@ -4719,6 +4766,361 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
     ] {
         let _ = socket.close(None).await;
     }
+    app.drain().await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_takeover_inherits_channel_slot_runtime_and_notifies_once() {
+    use serde_json::json;
+    use std::time::Instant;
+    use ycall_server::protocol::Snapshot;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("reconnect-takeover.sqlite3")).unwrap();
+    let buffer = logs();
+    let (app, url, task) = start(store.clone()).await;
+    let admin = Admin::new(&url, &app.store).await;
+
+    let (member_key, member_public) = key();
+    // The takeover target is an administrator so it has UsePriority; this lets
+    // the test observe that priority=true is inherited by the replacement.
+    let target_uid = app
+        .store
+        .recover_identity(member_public.clone())
+        .await
+        .unwrap();
+    let (mut old, old_welcome) = login(&url, &member_key, &member_public, "").await;
+    let Event::Welcome {
+        uid: member_uid,
+        snapshot: old_snapshot,
+        ..
+    } = old_welcome
+    else {
+        panic!("member login must Welcome")
+    };
+    assert_eq!(member_uid, target_uid);
+    let old_member = old_snapshot
+        .members
+        .iter()
+        .find(|member| member.uid == member_uid)
+        .expect("member in own welcome")
+        .clone();
+
+    assert!(
+        admin
+            .command(json!({"type":"channel","id":null,"name":"接管频道","kind":"voice"}))
+            .await
+    );
+    let channel = app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|channel| channel.name == "接管频道")
+        .expect("created takeover channel");
+    assert!(
+        command(
+            &mut old,
+            Command::Join {
+                request: "takeover-join".into(),
+                channel: channel.id.clone(),
+                password: String::new(),
+            }
+        )
+        .await
+        .0
+    );
+    assert!(
+        command(
+            &mut old,
+            Command::Controls {
+                request: "takeover-controls".into(),
+                send: true,
+                receive: true,
+            }
+        )
+        .await
+        .0
+    );
+    assert!(
+        admin
+            .command(json!({
+                "type": "priority",
+                "uid": member_uid,
+                "channel": channel.id,
+                "enabled": true
+            }))
+            .await
+    );
+
+    let (bob_key, bob_public) = key();
+    let (mut bob, bob_welcome) = login(&url, &bob_key, &bob_public, "").await;
+    assert!(matches!(bob_welcome, Event::Welcome { .. }));
+    assert!(
+        command(
+            &mut bob,
+            Command::Join {
+                request: "bob-join".into(),
+                channel: channel.id.clone(),
+                password: String::new(),
+            }
+        )
+        .await
+        .0
+    );
+    let baseline: Snapshot =
+        serde_json::from_value(admin.request("session", None).await.value["snapshot"].clone())
+            .expect("admin baseline snapshot");
+    let baseline_order: Vec<String> = baseline
+        .members
+        .iter()
+        .map(|member| member.uid.clone())
+        .collect();
+    let baseline_member = baseline
+        .members
+        .iter()
+        .find(|member| member.uid == member_uid)
+        .expect("member in baseline")
+        .clone();
+    assert_eq!(baseline_member.channel, channel.id);
+    assert_eq!(baseline_member.slot, old_member.slot);
+    assert_eq!(baseline_member.nickname, old_member.nickname);
+    assert!(baseline_member.priority);
+    assert!(
+        !baseline_member.input_muted,
+        "Controls send must be observable"
+    );
+    assert!(!baseline_member.output_muted);
+
+    // Drain bob's pre-takeover snapshots so the takeover window is counted alone.
+    let drain_deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if tokio::time::timeout(remaining, event(&mut bob))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    let (mut new_member, welcome) =
+        login_takeover(&url, &member_key, &member_public, "", "改名尝试", "").await;
+    let Event::Welcome {
+        snapshot: new_snapshot,
+        uid: new_uid,
+        ..
+    } = welcome
+    else {
+        panic!("reconnect takeover must Welcome")
+    };
+    assert_eq!(new_uid, member_uid);
+    let inherited = new_snapshot
+        .members
+        .iter()
+        .find(|member| member.uid == member_uid)
+        .expect("member in takeover welcome")
+        .clone();
+    assert_eq!(inherited.slot, baseline_member.slot, "slot is inherited");
+    assert_eq!(inherited.channel, channel.id, "old channel is inherited");
+    assert_eq!(
+        inherited.nickname, baseline_member.nickname,
+        "old nickname is inherited, not replaced by the Auth nickname"
+    );
+    assert_eq!(inherited.priority, baseline_member.priority);
+    assert_eq!(inherited.input_muted, baseline_member.input_muted);
+    assert_eq!(inherited.output_muted, baseline_member.output_muted);
+    assert_eq!(inherited.permissions, baseline_member.permissions);
+    assert_eq!(
+        new_snapshot
+            .members
+            .iter()
+            .map(|member| member.uid.clone())
+            .collect::<Vec<_>>(),
+        baseline_order,
+        "takeover snapshot order is stable (slot sorted)"
+    );
+    assert_eq!(
+        new_snapshot
+            .members
+            .iter()
+            .filter(|member| member.uid == member_uid)
+            .count(),
+        1
+    );
+
+    let old_end = until(&mut old, |event| matches!(event, Event::End { .. })).await;
+    let Event::End { message } = old_end else {
+        unreachable!()
+    };
+    assert!(
+        message.contains("重新登录") || message.contains("另一连接"),
+        "old session end message: {message}"
+    );
+    let _ = old.close(None).await;
+
+    let mut bob_kinds = Vec::new();
+    let mut notices = Vec::new();
+    let mut takeover_members = None;
+    let deadline = Instant::now() + Duration::from_millis(700);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, event(&mut bob)).await {
+            Ok(Event::Snapshot { snapshot }) => {
+                bob_kinds.push("snapshot");
+                takeover_members = Some(snapshot.members);
+            }
+            Ok(Event::Notice { message }) => {
+                bob_kinds.push("notice");
+                notices.push(message);
+            }
+            Ok(Event::End { message }) => panic!("observer ended during takeover: {message}"),
+            Ok(_) => bob_kinds.push("other"),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(
+        bob_kinds,
+        vec!["snapshot", "notice"],
+        "other members see exactly one snapshot then one reconnect notice (no leave/join)"
+    );
+    assert_eq!(notices, vec!["同名用户 重新连接".to_owned()]);
+    let takeover_members = takeover_members.expect("takeover snapshot for observer");
+    assert_eq!(
+        takeover_members
+            .iter()
+            .map(|member| member.uid.clone())
+            .collect::<Vec<_>>(),
+        baseline_order
+    );
+    let observed_member = takeover_members
+        .iter()
+        .find(|member| member.uid == member_uid)
+        .expect("member in observer snapshot");
+    assert_eq!(observed_member.slot, baseline_member.slot);
+    assert_eq!(observed_member.channel, channel.id);
+
+    // Old cleanup runs after the replacement is in the map: it must see
+    // Arc::ptr_eq false and leave the new session and snapshot alone.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        command(
+            &mut new_member,
+            Command::Ping {
+                request: "after-old-cleanup".into(),
+            }
+        )
+        .await
+        .0,
+        "old cleanup must not remove the replacement"
+    );
+    let log_text = buffer.text();
+    assert!(
+        log_text.contains("session_replaced old_conn="),
+        "missing session_replaced log"
+    );
+    assert!(
+        log_text.contains("reconnect=true inherited=true"),
+        "missing new session_open reconnect/inherited log"
+    );
+    assert!(
+        log_text.contains("cause=replaced"),
+        "missing old control_close cause=replaced log"
+    );
+    assert!(
+        log_text.contains("detail=by_conn="),
+        "missing old control_close replaced detail"
+    );
+
+    // A normal duplicate login (no reconnect flag) is still rejected and does
+    // not disturb the replacement.
+    let (mut duplicate, rejected) = login(&url, &member_key, &member_public, "").await;
+    assert!(matches!(rejected, Event::End { .. }));
+    let _ = duplicate.close(None).await;
+    assert!(
+        command(
+            &mut new_member,
+            Command::Ping {
+                request: "after-duplicate".into(),
+            }
+        )
+        .await
+        .0
+    );
+
+    let _ = new_member.close(None).await;
+    let _ = bob.close(None).await;
+    drop(admin);
+    app.drain().await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_reconnect_admission_keeps_the_old_session_untouched() {
+    use ycall_server::protocol::Snapshot;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("reconnect-rejected.sqlite3")).unwrap();
+    let (app, url, task) = start(store.clone()).await;
+    let admin = Admin::new(&url, &app.store).await;
+    let (member_key, member_public) = key();
+    let (mut old, welcome) = login(&url, &member_key, &member_public, "").await;
+    let Event::Welcome { uid, .. } = welcome else {
+        panic!("member login must Welcome")
+    };
+
+    // Ban directly in the store so the old socket is NOT kicked by management.
+    // This exercises admit's own banned check: it must reject before eviction.
+    store
+        .ban(AdminActor::Local, uid.clone(), true)
+        .await
+        .unwrap();
+    let (mut rejected, outcome) =
+        login_takeover(&url, &member_key, &member_public, "", "改名尝试", "").await;
+    let Event::End { message } = outcome else {
+        panic!("banned reconnect must be rejected")
+    };
+    assert!(message.contains("封禁"), "unexpected rejection: {message}");
+    let _ = rejected.close(None).await;
+
+    assert!(
+        command(
+            &mut old,
+            Command::Ping {
+                request: "old-still-here".into(),
+            }
+        )
+        .await
+        .0,
+        "a rejected reconnect must leave the old session untouched"
+    );
+    let snapshot: Snapshot =
+        serde_json::from_value(admin.request("session", None).await.value["snapshot"].clone())
+            .expect("admin snapshot after rejected reconnect");
+    assert_eq!(
+        snapshot
+            .members
+            .iter()
+            .filter(|member| member.uid == uid)
+            .count(),
+        1,
+        "old member must remain exactly once"
+    );
+
+    store
+        .ban(AdminActor::Local, uid.clone(), false)
+        .await
+        .unwrap();
+    let _ = old.close(None).await;
+    drop(admin);
     app.drain().await.unwrap();
     task.await.unwrap();
 }

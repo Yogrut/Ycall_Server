@@ -83,6 +83,20 @@ struct Session {
     peer: String,
     opened: Instant,
     close_cause: RwLock<Option<CloseCause>>,
+    reconnected: bool,
+    inherited_channel: bool,
+}
+/// Runtime state copied from a same-UID session being replaced by S2 takeover.
+struct TakeoverState {
+    conn_id: u64,
+    nickname: String,
+    channel: String,
+    slot: u16,
+    priority: bool,
+    send: bool,
+    receive: bool,
+    transmission: u64,
+    muted: HashSet<String>,
 }
 struct FileScope {
     channel: CancellationToken,
@@ -143,6 +157,10 @@ impl Session {
         self.mark_close(CloseCause::ServerEnd);
         *self.reason.write().unwrap() = message.into();
         self.cancel.cancel();
+    }
+    fn end_with(&self, cause: CloseCause, message: &str) {
+        self.mark_close(cause);
+        self.end(message);
     }
     fn mark_close(&self, cause: CloseCause) {
         let mut slot = self
@@ -467,6 +485,27 @@ fn checked_file_session<'a>(
 fn snapshot(hub: &Hub, viewer: &Session) -> Snapshot {
     let access = viewer.access.read().unwrap().clone();
     let own = viewer.member.read().unwrap().uid.clone();
+    let mut members: Vec<Member> = hub
+        .sessions
+        .values()
+        .filter(|s| !s.cancel.is_cancelled())
+        .filter(|s| {
+            let m = s.member.read().unwrap();
+            m.uid == own
+                || (access.can(ViewChannel, Some(&m.channel))
+                    && access.can(Subscribe, Some(&m.channel)))
+        })
+        .map(|s| {
+            let mut member = s.member.read().unwrap().clone();
+            member.priority = s.priority.load(Ordering::Acquire);
+            member.input_muted = !s.send.load(Ordering::Acquire);
+            member.output_muted = !s.receive.load(Ordering::Acquire);
+            member
+        })
+        .collect();
+    // Stable listener-visible order (slot first) so reconnect/takeover does not
+    // reshuffle members merely because the map was rehashed.
+    members.sort_by(|a, b| a.slot.cmp(&b.slot).then_with(|| a.uid.cmp(&b.uid)));
     Snapshot {
         access: Some(access.clone().public()),
         server: Some(ServerInfo {
@@ -481,24 +520,7 @@ fn snapshot(hub: &Hub, viewer: &Session) -> Snapshot {
             .filter(|r| access.can(ViewChannel, Some(&r.channel.id)))
             .map(|r| r.channel.clone())
             .collect(),
-        members: hub
-            .sessions
-            .values()
-            .filter(|s| !s.cancel.is_cancelled())
-            .filter(|s| {
-                let m = s.member.read().unwrap();
-                m.uid == own
-                    || (access.can(ViewChannel, Some(&m.channel))
-                        && access.can(Subscribe, Some(&m.channel)))
-            })
-            .map(|s| {
-                let mut member = s.member.read().unwrap().clone();
-                member.priority = s.priority.load(Ordering::Acquire);
-                member.input_muted = !s.send.load(Ordering::Acquire);
-                member.output_muted = !s.receive.load(Ordering::Acquire);
-                member
-            })
-            .collect(),
+        members,
     }
 }
 fn notify(hub: &Hub) {
@@ -883,6 +905,7 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
                 .channel_password_hash(default_channel.clone())
                 .await?
                 .is_some(),
+            reconnect: true,
         },
     )
     .await?;
@@ -900,6 +923,7 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             nickname,
             password,
             channel_password,
+            reconnect,
         } = serde_json::from_str(&raw)?
         else {
             bail!("请先验证身份");
@@ -938,7 +962,7 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             &default_channel,
             hash,
             server_hash,
-            Some(ConnectionInfo::new(conn_id, peer)),
+            Some(ConnectionInfo::new(conn_id, peer, reconnect)),
         )
         .await
     };
@@ -971,6 +995,8 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             channel = %own.channel,
             slot = own.slot,
             peer = %session.peer,
+            reconnect = session.reconnected,
+            inherited = session.inherited_channel,
             "session_open"
         );
     }
@@ -1118,10 +1144,28 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
     session.stop_voice().await;
     {
         let mut hub = app.hub.lock().await;
-        hub.sessions.remove(&uid);
-        let channel = session.member.read().unwrap().channel.clone();
-        cleanup_empty_channel(&app, &mut hub, channel).await;
-        notify(&hub);
+        let old_channel = session.member.read().unwrap().channel.clone();
+        let still_current = hub
+            .sessions
+            .get(&uid)
+            .is_some_and(|current| Arc::ptr_eq(current, &session));
+        if still_current {
+            hub.sessions.remove(&uid);
+            cleanup_empty_channel(&app, &mut hub, old_channel).await;
+            notify(&hub);
+        } else {
+            // S2 takeover already inserted the replacement and sent its one
+            // snapshot. Never remove the new session or emit leave/join. Only
+            // an old channel the replacement did not inherit may need cleanup.
+            let new_in_other_channel = hub
+                .sessions
+                .get(&uid)
+                .is_some_and(|current| current.member.read().unwrap().channel != old_channel);
+            if new_in_other_channel {
+                cleanup_empty_channel(&app, &mut hub, old_channel).await;
+                notify(&hub);
+            }
+        }
     }
     let _ = writer.await;
     let cause = session
@@ -1174,12 +1218,15 @@ async fn admit(
     connection: Option<ConnectionInfo>,
 ) -> Result<(Arc<Session>, mpsc::Receiver<Event>)> {
     let connection = connection.unwrap_or_else(ConnectionInfo::anonymous);
+    let reconnect_requested = connection.reconnect;
     let mut hub = app.hub.lock().await;
-    if hub.sessions.len() >= hub.server.max_members as usize {
-        bail!("服务器人数已达上限（{} 人）", hub.server.max_members);
-    }
-    if hub.sessions.contains_key(&uid) {
+    let old_session = hub.sessions.get(&uid).cloned();
+    if old_session.is_some() && !reconnect_requested {
         bail!("此身份已在另一客户端连接，请先断开原连接");
+    }
+    // Replacing an existing same-UID session does not change the occupancy.
+    if old_session.is_none() && hub.sessions.len() >= hub.server.max_members as usize {
+        bail!("服务器人数已达上限（{} 人）", hub.server.max_members);
     }
     // Grants/bans use this lock too. Credentials were checked before acquiring it,
     // so only mutable identity state is refreshed here, without repeating Argon2.
@@ -1199,67 +1246,159 @@ async fn admit(
         bail!("频道配置已改变，请重新连接");
     }
     let access = app.store.access(uid.clone()).await?;
+
+    // Capture the old session only after every admission check succeeded, so a
+    // rejected reconnect never disturbs the current member.
+    let old: Option<TakeoverState> = old_session.as_ref().map(|session| {
+        let member = session.member.read().unwrap().clone();
+        TakeoverState {
+            conn_id: session.conn_id,
+            nickname: member.nickname,
+            channel: member.channel,
+            slot: member.slot,
+            priority: session.priority.load(Ordering::Acquire),
+            send: session.send.load(Ordering::Acquire),
+            receive: session.receive.load(Ordering::Acquire),
+            transmission: session.transmission.load(Ordering::Acquire),
+            muted: session.muted.read().unwrap().clone(),
+        }
+    });
+
+    // S2 takeover inherits the old channel when it still exists and the refreshed
+    // access permits it; otherwise fall back to the authenticated default channel.
+    let mut member_channel = channel.to_owned();
+    let mut inherited_channel = false;
+    if let Some(state) = &old {
+        if let Some(room) = hub
+            .rooms
+            .iter()
+            .find(|room| room.channel.id == state.channel)
+        {
+            if access.can(ViewChannel, Some(&state.channel))
+                && (room.channel.kind != ChannelKind::Voice
+                    || access.can(JoinVoice, Some(&state.channel)))
+            {
+                if state.channel != channel {
+                    inherited_channel = true;
+                }
+                member_channel = state.channel.clone();
+            }
+        }
+    }
     let room = hub
         .rooms
         .iter()
-        .find(|r| r.channel.id == channel)
+        .find(|r| r.channel.id == member_channel)
         .context(Rejected("频道不存在"))?;
-    if !access.can(ViewChannel, Some(channel))
-        || (room.channel.kind == ChannelKind::Voice && !access.can(JoinVoice, Some(channel)))
+    if !access.can(ViewChannel, Some(&member_channel))
+        || (room.channel.kind == ChannelKind::Voice
+            && !access.can(JoinVoice, Some(&member_channel)))
     {
         bail!(Rejected("没有进入默认频道的权限"));
     }
-    let permissions = access.permissions(channel);
+    let permissions = access.permissions(&member_channel);
     let privilege_available = app.store.privilege_available().await?;
-    let slot = (0..TRACKS as u16)
-        .find(|slot| {
-            hub.sessions
-                .values()
-                .all(|s| s.member.read().unwrap().slot != *slot)
-        })
-        .context("成员容量已满")?;
+
+    let slot = if let Some(state) = &old {
+        // Keep the listener-visible slot stable across takeover.
+        state.slot
+    } else {
+        (0..TRACKS as u16)
+            .find(|slot| {
+                hub.sessions
+                    .values()
+                    .all(|s| s.member.read().unwrap().slot != *slot)
+            })
+            .context("成员容量已满")?
+    };
+    let nickname = old
+        .as_ref()
+        .map_or(nickname, |state| state.nickname.clone());
+    let priority = old.as_ref().is_some_and(|state| state.priority);
+    let send = old.as_ref().is_some_and(|state| state.send) && permissions.speak;
+    let receive = old.as_ref().is_none_or(|state| state.receive);
+    let transmission = old.as_ref().map_or(0, |state| state.transmission);
+    let muted = old
+        .as_ref()
+        .map(|state| state.muted.clone())
+        .unwrap_or_default();
     let (out, rx) = mpsc::channel(128);
     let cancel = app.shutdown.child_token();
     let session = Arc::new(Session {
         token: uuid::Uuid::new_v4().to_string(),
         files: RwLock::new(FileScope::new(&cancel)),
         access: RwLock::new(access),
-        priority: Arc::new(AtomicBool::new(false)),
+        priority: Arc::new(AtomicBool::new(priority)),
         member: RwLock::new(Member {
-            priority: false,
+            priority,
             uid: uid.clone(),
-            nickname,
-            channel: channel.into(),
+            nickname: nickname.clone(),
+            channel: member_channel,
             slot,
             admin: identity.admin,
             permissions: permissions.clone(),
-            input_muted: true,
-            output_muted: false,
+            input_muted: !send,
+            output_muted: !receive,
         }),
         out,
         cancel,
         reason: Arc::new(RwLock::new("服务器连接已结束".into())),
-        send: AtomicBool::new(false),
-        receive: AtomicBool::new(true),
+        send: AtomicBool::new(send),
+        receive: AtomicBool::new(receive),
         speak: AtomicBool::new(permissions.speak),
-        transmission: Arc::new(AtomicU64::new(0)),
-        muted: RwLock::new(HashSet::new()),
+        transmission: Arc::new(AtomicU64::new(transmission)),
+        muted: RwLock::new(muted),
         voice: Mutex::new(None),
         conn_id: connection.conn_id,
         peer: connection.peer,
         opened: connection.opened,
         close_cause: RwLock::new(None),
+        reconnected: old.is_some(),
+        inherited_channel,
     });
+
+    if let Some(state) = &old {
+        if let Some(current) = &old_session {
+            current.end_with(
+                CloseCause::Replaced {
+                    by_conn: connection.conn_id,
+                },
+                "此身份已在另一连接重新登录",
+            );
+        }
+        tracing::info!(
+            old_conn = state.conn_id,
+            new_conn = connection.conn_id,
+            uid = %short_id(&uid),
+            "session_replaced"
+        );
+    }
+    // Atomic same-UID replacement: no map gap and exactly one snapshot for the
+    // other members. The old cleanup task later sees Arc::ptr_eq false and
+    // must not remove/notify this new session.
     hub.sessions.insert(uid.clone(), session.clone());
     session.emit(Event::Welcome {
         privilege_available,
-        uid,
+        uid: uid.clone(),
         server: app.server_id.clone(),
         session: session.token.clone(),
         tracks: TRACKS as u16,
         snapshot: snapshot(&hub, &session),
     });
     notify(&hub);
+    if old.is_some() {
+        // At most one "reconnected" event for other online members; never a
+        // leave/join pair. The reconnecting member itself does not receive it.
+        let notice = format!("{nickname} 重新连接");
+        for other in hub.sessions.values() {
+            let other_uid = other.member.read().unwrap().uid.clone();
+            if other_uid != uid && !other.cancel.is_cancelled() {
+                other.emit(Event::Notice {
+                    message: notice.clone(),
+                });
+            }
+        }
+    }
     Ok((session, rx))
 }
 

@@ -173,6 +173,7 @@ impl Fixture {
                 nickname: "Native local identity".into(),
                 password: String::new(),
                 channel_password: String::new(),
+                reconnect: false,
             },
         )
         .await;

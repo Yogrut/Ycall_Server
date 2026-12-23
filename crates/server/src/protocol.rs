@@ -206,6 +206,10 @@ pub enum Command {
         password: String,
         #[serde(default)]
         channel_password: String,
+        /// S2 reconnect intent: only a valid capability-gated Auth may take
+        /// over an existing same-UID session. Ordinary logins omit it.
+        #[serde(default)]
+        reconnect: bool,
     },
     ServerSettings {
         request: String,
@@ -421,6 +425,9 @@ pub enum Event {
         password_required: bool,
         #[serde(default)]
         channel_password_required: bool,
+        /// Advertises that this server supports `Auth.reconnect` takeover.
+        #[serde(default)]
+        reconnect: bool,
     },
     Welcome {
         #[serde(default)]

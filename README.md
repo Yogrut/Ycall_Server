@@ -247,4 +247,14 @@ Remove-Item Env:YCALL_LOAD_SECONDS, Env:YCALL_LOAD_REPORT
 - **配置**：`YCALL_CONTROL_TIMEOUT_MS`（默认 30000；100..=600000）控制已认证控制连接的读超时；`YCALL_STATS_INTERVAL_MS`（默认 30000；`0` 关闭周期统计；10..=3600000）。见 `.env.example`。
 - **脱敏**：客户端地址统一为 IPv4 `/16` 前缀 + 端口（`a.b.*.*:port`）或 IPv6 `/32` + 端口；UID 只打前 8 位；不记录密码、频道密码、签名、公钥、文件 session token、权限码或完整错误字符串（只记 ErrorKind/OS 错误码）。启动监听日志只打端口，不打印服务器监听/公网地址。
 - **测试**：`cargo test --offline` 覆盖 `observability` 单测（脱敏/关闭原因/统计 delta）、控制读超时日志、正常 peer close 日志、认证失败不泄密、周期统计任务日志；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`。
-- 该分支尚未实现 S2（`reconnect=true` 同 UID 接管/频道继承）；控制读超时从 45 s 降为默认 30 s，可用上述环境变量回退。
+- S1 提交时尚未实现 S2（`reconnect=true` 同 UID 接管/频道继承），已在下一节完成；控制读超时从 45 s 降为默认 30 s，可用上述环境变量回退。
+
+
+## 6a S2：同 UID 重连接管（能力协商 + 继承）
+
+- **协议**：`Challenge` 新增 `reconnect: true` 能力；`Auth` 新增可选 `reconnect: bool`（缺省 `false`）。普通登录/旧客户端不带该字段时仍按原规则拒绝同 UID 重复连接；只有服务端宣告能力后重连客户端才发送该标志。未提升协议 VERSION。
+- **准入顺序**：仅当 `Auth.reconnect == true` 且存在同 UID 会话时尝试接管；先完成原有全部准入检查（封禁、服务器密码、默认频道/频道密码哈希、频道权限、人数上限；替换不增加人数），失败时绝不驱逐旧会话。旧会话不存在时等同普通登录（不继承），旧会话仍占用 UID 且未带 `reconnect` 时照旧拒绝。
+- **原子接管**：在同一 hub 锁下替换 map 项并发送新 Welcome；旧会话标记 `CloseCause::Replaced { new_conn }`、原因“此身份已在另一连接重新登录”并收到 `End`。新会话继承旧 `uid`、`nickname`、旧频道（仍存在且当前 access 允许 View/Join 时；否则回退认证默认频道）、`slot`、`priority`、`send`/`receive`、`speak`（按新权限）、`transmission`、个人静音集合；`admin`/权限按数据库刷新；旧文件 token/语音 worker/队列全部作废，新会话从 `voice: None` 开始。C2 客户端接管成功后跳过初始 `Controls{false,false}`。
+- **对外可见性**：其他在线成员只收到一次新快照 + 一次 `Notice {"<nickname> 重新连接"}`（不发给新会话；没有 leave/join 成对通知）；快照 `members` 按 slot 再 uid 稳定排序，接管前后顺序稳定、slot 不变。旧清理任务仅在当前 map 项与自身 `Arc::ptr_eq` 时移除并通知；被接管时跳过，避免误删新会话。若新会话未继承旧频道，旧清理只清理该空临时频道并补一次合法快照。
+- **日志**：`session_replaced old_conn=… new_conn=… uid=…`；旧 `control_close cause=replaced detail=by_conn=…`；新 `session_open reconnect=true inherited=true/false`。
+- **测试**：`control` 集成新增 `reconnect_takeover_inherits_channel_slot_runtime_and_notifies_once`（slot/频道/昵称/priority/Controls 继承、稳定顺序、其他成员恰好一次快照+一次 Notice、旧清理不误删新会话、普通重复登录仍拒绝）与 `failed_reconnect_admission_keeps_the_old_session_untouched`（admit 阶段拒绝后旧连接仍存活）；原有控制/文件/原生/独立性测试继续通过。客户端端到端接管验证在 Client 仓库 C2。

@@ -33,14 +33,17 @@ pub(super) struct ConnectionInfo {
     pub conn_id: u64,
     pub peer: String,
     pub opened: Instant,
+    /// The Auth request carried the optional S2 `reconnect: true` flag.
+    pub reconnect: bool,
 }
 
 impl ConnectionInfo {
-    pub(super) fn new(conn_id: u64, peer: SocketAddr) -> Self {
+    pub(super) fn new(conn_id: u64, peer: SocketAddr, reconnect: bool) -> Self {
         Self {
             conn_id,
             peer: redact_addr(peer),
             opened: Instant::now(),
+            reconnect,
         }
     }
 
@@ -49,6 +52,7 @@ impl ConnectionInfo {
             conn_id: 0,
             peer: "unknown".into(),
             opened: Instant::now(),
+            reconnect: false,
         }
     }
 }
@@ -110,8 +114,7 @@ pub(super) enum CloseCause {
         timeout_ms: u64,
     },
     WriteError(ErrorInfo),
-    /// Reserved for the S2 same-UID reconnect takeover step.
-    #[allow(dead_code)]
+    /// Same-UID reconnect took over this session.
     Replaced {
         by_conn: u64,
     },
