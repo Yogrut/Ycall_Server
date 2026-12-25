@@ -246,7 +246,10 @@ async fn control_read_timeout_is_logged_as_read_timeout_without_full_addresses()
     )
     .await
     .expect("control read timeout must close the session");
-    assert!(matches!(next, Event::End { .. }));
+    assert!(
+        matches!(&next, Event::End { message } if message.contains("控制连接读取超时")),
+        "read_timeout End must explain the timeout, got: {next:?}"
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -278,6 +281,18 @@ async fn control_read_timeout_is_logged_as_read_timeout_without_full_addresses()
     assert!(
         logs.contains("detail=timeout_ms=150"),
         "missing configured timeout detail: {logs}"
+    );
+    let close_line = logs
+        .lines()
+        .find(|line| line.contains("control_close") && line.contains("cause=read_timeout"))
+        .expect("control_close read_timeout line");
+    assert!(
+        close_line.contains("控制连接读取超时") && close_line.contains("150 ms 无消息"),
+        "read_timeout reason must match its cause: {close_line}"
+    );
+    assert!(
+        !close_line.contains("客户端接收过慢"),
+        "slow-client emit overwrote the read_timeout reason: {close_line}"
     );
     assert!(
         logs.contains("peer=127.0.*.*:"),

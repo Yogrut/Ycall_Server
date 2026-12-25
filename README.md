@@ -258,3 +258,10 @@ Remove-Item Env:YCALL_LOAD_SECONDS, Env:YCALL_LOAD_REPORT
 - **对外可见性**：其他在线成员只收到一次新快照 + 一次 `Notice {"<nickname> 重新连接"}`（不发给新会话；没有 leave/join 成对通知）；快照 `members` 按 slot 再 uid 稳定排序，接管前后顺序稳定、slot 不变。旧清理任务仅在当前 map 项与自身 `Arc::ptr_eq` 时移除并通知；被接管时跳过，避免误删新会话。若新会话未继承旧频道，旧清理只清理该空临时频道并补一次合法快照。
 - **日志**：`session_replaced old_conn=… new_conn=… uid=…`；旧 `control_close cause=replaced detail=by_conn=…`；新 `session_open reconnect=true inherited=true/false`。
 - **测试**：`control` 集成新增 `reconnect_takeover_inherits_channel_slot_runtime_and_notifies_once`（slot/频道/昵称/priority/Controls 继承、稳定顺序、其他成员恰好一次快照+一次 Notice、旧清理不误删新会话、普通重复登录仍拒绝）与 `failed_reconnect_admission_keeps_the_old_session_untouched`（admit 阶段拒绝后旧连接仍存活）；原有控制/文件/原生/独立性测试继续通过。客户端端到端接管验证在 Client 仓库 C2。
+
+
+## 6a 收尾：control_close 的 cause / reason 对齐
+
+- **首因一致**：`Session::end_with(cause, reason)` 在 `close_cause` 为空时同时记录 cause 与 reason；后续 `end()`、慢客户端 `emit()` 失败（“客户端接收过慢，连接已结束”）只取消连接，不再覆盖先到的 cause/reason。
+- **读超时原因**：读超时分支改为 `CloseCause::ReadTimeout { timeout_ms }` + `reason=控制连接读取超时（N ms 无消息），连接已结束`；`control_close` 不再出现 `cause=read_timeout` 却写 `reason=客户端接收过慢，连接已结束`。其他关闭原因保持首因获胜，接管 `cause=replaced` 与原因仍正确。
+- **回归**：`control_read_timeout_is_logged_as_read_timeout_without_full_addresses` 同时断言日志与客户端 `End` 原因；新增 `read_timeout_reason_is_not_overwritten_by_late_slow_client_emit`（读超时后填满 128 事件队列触发晚到慢客户端 emit，校验 cause/reason 仍为 read_timeout）。脱敏规则不变，日志仍不含完整地址。

@@ -154,13 +154,25 @@ impl Session {
         }
     }
     fn end(&self, message: &str) {
-        self.mark_close(CloseCause::ServerEnd);
-        *self.reason.write().unwrap() = message.into();
-        self.cancel.cancel();
+        self.end_with(CloseCause::ServerEnd, message);
     }
+    /// First close wins: cause and reason are recorded together, so a late
+    /// `emit()` failure ("客户端接收过慢") cannot overwrite a read timeout,
+    /// peer close, takeover or shutdown reason.
     fn end_with(&self, cause: CloseCause, message: &str) {
-        self.mark_close(cause);
-        self.end(message);
+        let mut slot = self
+            .close_cause
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_none() {
+            *slot = Some(cause);
+            *self
+                .reason
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = message.into();
+        }
+        drop(slot);
+        self.cancel.cancel();
     }
     fn mark_close(&self, cause: CloseCause) {
         let mut slot = self
@@ -1087,9 +1099,11 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             }
             Err(_) => {
                 app.control_timeouts.fetch_add(1, Ordering::Relaxed);
-                session.mark_close(CloseCause::ReadTimeout {
-                    timeout_ms: control_timeout.as_millis() as u64,
-                });
+                let timeout_ms = control_timeout.as_millis() as u64;
+                session.end_with(
+                    CloseCause::ReadTimeout { timeout_ms },
+                    &format!("控制连接读取超时（{timeout_ms} ms 无消息），连接已结束"),
+                );
                 break;
             }
         };
@@ -2362,6 +2376,42 @@ mod tests {
             "a member was admitted after drain completed"
         );
         assert!(app.hub.lock().await.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_timeout_reason_is_not_overwritten_by_late_slow_client_emit() {
+        let (_temp, app, public) = admission_fixture().await;
+        let uid = crate::identity::key(&public).unwrap().0;
+        let (session, _rx) = admit(&app, "slow".into(), uid, "lobby", None, None, None)
+            .await
+            .unwrap();
+        let timeout_message = "控制连接读取超时（150 ms 无消息），连接已结束";
+        session.end_with(CloseCause::ReadTimeout { timeout_ms: 150 }, timeout_message);
+        // Fill the 128-event outbound queue (Welcome + 127 notices), then make
+        // emit() fail. The late "客户端接收过慢，连接已结束" path must neither
+        // change the first cause nor overwrite its reason.
+        for _ in 0..200 {
+            session.emit(Event::Notice {
+                message: "fill".into(),
+            });
+        }
+        let cause = session
+            .close_cause
+            .read()
+            .unwrap()
+            .clone()
+            .expect("timeout cause recorded");
+        assert!(
+            matches!(cause, CloseCause::ReadTimeout { timeout_ms: 150 }),
+            "first cause must remain read_timeout: {cause:?}"
+        );
+        assert_eq!(
+            *session.reason.read().unwrap(),
+            timeout_message,
+            "late slow-client emit must not overwrite the read_timeout reason"
+        );
+        app.hub.lock().await.sessions.clear();
+        app.drain().await.unwrap();
     }
 
     #[tokio::test]
