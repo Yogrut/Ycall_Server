@@ -65,6 +65,8 @@ impl Store {
         }
         let root = file_root(source);
         let output_root = file_root(destination);
+        let tls_source = crate::tls::tls_root(source);
+        let tls_output = crate::tls::tls_root(destination);
         let _lock = if root.exists() {
             let lock = std::fs::OpenOptions::new()
                 .read(true)
@@ -80,6 +82,14 @@ impl Store {
         };
         if output_root.exists() {
             bail!("备份附属文件目录已存在，请使用新的备份路径");
+        }
+        if tls_output.exists() {
+            bail!("备份附属 TLS 目录已存在，请使用新的备份路径");
+        }
+        if tls_source.exists()
+            && (!crate::tls::key_path(source).is_file() || !crate::tls::cert_path(source).is_file())
+        {
+            bail!("TLS 身份不完整，拒绝生成不完整备份；请先修复或恢复 TLS 身份");
         }
         let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let files = if version >= 3 {
@@ -115,6 +125,10 @@ impl Store {
                 std::fs::copy(root.join(&id), output_root.join(&id))
                     .context("频道文件备份未完成；请勿使用不完整备份")?;
             }
+        }
+        if tls_source.exists() {
+            copy_tls_directory(&tls_source, &tls_output)
+                .context("TLS 身份备份未完成；请勿使用不完整备份")?;
         }
         Ok(())
     }
@@ -816,6 +830,35 @@ fn file_root(path: &Path) -> PathBuf {
     path.push(".files");
     PathBuf::from(path)
 }
+
+/// Copy the TLS identity directory into a new backup. The private key keeps
+/// 0600 permissions (and the directory 0700) on Unix; Windows relies on the
+/// per-user profile directory instead of a force-changed ACL, as documented.
+fn copy_tls_directory(source: &Path, output: &Path) -> Result<()> {
+    std::fs::create_dir(output).context("无法创建备份 TLS 目录")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o700))?;
+    }
+    for entry in std::fs::read_dir(source).context("无法读取 TLS 身份目录")? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !kind.is_file() {
+            bail!("TLS 身份目录包含不支持的条目，拒绝备份");
+        }
+        let name = entry.file_name();
+        let target = output.join(&name);
+        std::fs::copy(entry.path(), &target).context("复制 TLS 身份文件失败")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
 fn privilege_digest(code: &str) -> String {
     use base64::Engine;
     use sha2::{Digest, Sha256};
