@@ -1,8 +1,10 @@
 # Ycall Server
 
+2026-12-27 服务端 TLS：`YCALL_BIND` 改为 TLS 1.3 监听（控制 WS 与文件 HTTP 共用）；自签 ECDSA P-256 身份存 `<db>.tls/`，启动只打印 TLS 已启用与 SPKI SHA-256 指纹；新增 `show-tls-fingerprint`、`renew-tls-cert`、回环可选 `YCALL_PLAINTEXT_BIND` 与回环最小 `YCALL_HEALTH_BIND`；公网不再提供 health；备份包含 `.tls`。只做服务端，**客户端 SPKI 校验/旧客户端与 Web 适配、双 pin 轮换等尚未实施**；旧客户端/旧反代暂时不能直接连新 TLS 入口，详见下方“TLS 服务端（2026-12-27）”。`server_id`、`server-pins.json` 语义、语音 UDP/Noise 与端口不变。
+
 2026-10-30 媒体协议切换：Server 仅保留 Ycall 自有 UDP 语音，默认 UDP 30500；移除 WebRTC、SDP、ICE、RTP 音轨适配及其依赖。现有 WebSocket 仍承担 UID 认证、频道、权限和管理控制，不承载语音。Voice 请求返回 VoiceEndpoint，客户端完成 Noise NK 与 P-256 身份绑定后收发 Opus。保留当前数据，无本次数据库迁移。
 
-媒体监听使用 `YCALL_MEDIA_BIND` / `YCALL_MEDIA_PORT`，发布地址使用 `YCALL_PUBLIC_IP`；没有第二套可选媒体端口。普通 HTTP 反代不转发 UDP。控制入口的 HTTP/HTTPS 由部署者显式选择，不自动改写。Windows 原生客户端先接入；旧 Web 语音不兼容此版本，Web 适配按用户决定后置，不为它保留 Server WebRTC。未重启用户实例。结构、参数及验证边界见服务端结构与数据处理。下方日期条目是历史实施记录，其媒体描述已被本条替代。
+媒体监听使用 `YCALL_MEDIA_BIND` / `YCALL_MEDIA_PORT`，发布地址使用 `YCALL_PUBLIC_IP`；没有第二套可选媒体端口。普通 HTTP 反代不转发 UDP。控制入口现由 2026-12-27 TLS 条目定义（`YCALL_BIND` 自身终止 TLS 1.3）。Windows 原生客户端先接入；旧 Web 语音不兼容此版本，Web 适配按用户决定后置，不为它保留 Server WebRTC。未重启用户实例。结构、参数及验证边界见服务端结构与数据处理。下方日期条目是历史实施记录，其媒体/传输描述已被本条及 TLS 条目替代。
 
 2026-10-27 权限收敛：用户明确撤销旧个人直接授权。Server schema **v14** 停用五个历史权限位的读写与鉴权，仅使用现有服务器组、当前频道组及本服受保护管理员身份；grant/direct 协议退役，Web 需同步更新。历史列保留，不重置数据；升级先备份原库与文件目录，回滚使用升级前配套备份，不能直接换回旧二进制。本条覆盖下方 v12 保留旧授权的历史说明。独立部署实测、架构边界、验证与未完成项见 本轮审查。
 
@@ -10,7 +12,7 @@
 
 2026-10-24 消息附件整改：消息附件仅需 `text` 权限，独立 8 MiB 上限；频道文件继续使用文件权限与限速。文件新增上传日期，通信库增量至 v11。旧文件未知日期留空，原对象与身份保留。具体边界、验证及升级说明见 本轮记录。
 
-单端发布：只复制本目录，运行 `cargo build --release --locked --bin ycall-server`；发布当前目标平台的 `target/release/ycall-server`（Windows 为 `.exe`），无需 ID、Web、Node 或兄弟源码。Linux 运行系统依赖以本目录 Dockerfile 为准。启动显式设置原 `YCALL_DATABASE` 绝对路径及自身监听/来源/媒体配置；持久卷属于 Server，不能指向 ID 的数据目录。升级前停止写入并使用本服 backup 命令配套备份数据库与 `.files`；回滚旧格式须恢复成套备份，不能让旧二进制直接打开升级后的数据库。
+单端发布：只复制本目录，运行 `cargo build --release --locked --bin ycall-server`；发布当前目标平台的 `target/release/ycall-server`（Windows 为 `.exe`），无需 ID、Web、Node 或兄弟源码。Linux 运行系统依赖以本目录 Dockerfile 为准。启动显式设置原 `YCALL_DATABASE` 绝对路径及自身监听/来源/媒体配置；持久卷属于 Server，不能指向 ID 的数据目录。升级前停止写入并使用本服 backup 命令配套备份数据库、`.files` 与 `.tls`；回滚旧格式须恢复成套备份，不能让旧二进制直接打开升级后的数据库。
 
 2026-10-24 边界整改：媒体音轨确认缓存沿用频道广播的 160ms 时限，迟到确认丢弃过期声音；缓存与实时广播使用同一来源时间，保留 RTP 流内序号、时钟和丢包信息，不应用层补发。数据库阻塞任务统一限制为 64 个，超量明确拒绝，取消调用者不提前释放仍在执行的 SQL 预算，停服排空包含数据库工作。不新增数据库迁移。实际隔离构建、产物启动和未完成项见 核查记录。下方日期段落保留历史背景，现行要求以 PLAN.md 为准。
 
@@ -42,6 +44,14 @@
 
 ## 传输加密、确认与媒体恢复
 
+### TLS 服务端（2026-12-27）
+
+当前 `YCALL_BIND` 只监听 **TLS 1.3**（rustls 0.23 + ring + tokio-rustls 0.26；仅 TLS 1.3、ALPN `http/1.1`、禁用会话票据/恢复）；同一 TCP 端口继续提供 WS 控制与文件 HTTP。证书为 ECDSA P-256 自签、有效期 10 年，SAN URI `urn:ycall:server:<server_id>`；私钥与证书存 `<db>.tls/server.key`、`server.crt`，Unix 私钥 0600、目录 0700，Windows 使用用户私有目录（不强改 ACL）。首次 `serve` 生成，之后复用；key/cert 不匹配、损坏、SAN 与当前 `server_id` 不符或只存在其中一侧时启动失败，不自动重建。
+
+SPKI SHA-256 指纹为证书公钥 DER 的 SHA-256（base64url 无补零，43 字符）。启动日志只打印 `TLS 已启用；SPKI SHA-256 指纹：<指纹>`；`ycall-server show-tls-fingerprint` 输出同一行且不生成/不监听；`ycall-server renew-tls-cert` 用现有私钥重签 10 年证书，**SPKI/指纹不变**（不是换 key；换 key 的双 pin 流程未在本步实施）。`YCALL_PLAINTEXT_BIND` 为默认关闭的回环-only 明文 legacy 监听（控制 WS + 文件，无 health，非回环启动失败）；`YCALL_HEALTH_BIND` 为默认关闭的回环-only 明文 health 监听，只返回 `{"status":"ok"}`（媒体不健康为 503 `{"status":"media-unavailable"}`）；公网 TLS 端口不再提供 `/api/ycall/health`（404）或其他返回服务名的无鉴权接口。Dockerfile 示例设置回环 health 并由 HEALTHCHECK 读取 `${YCALL_HEALTH_BIND}`；Compose 不发布该端口。
+
+`YCALL_ALLOWED_ORIGINS` / `YCALL_SERVER_ORIGINS` 现在接受 `http|https|ws|wss`，其中 `ws/wss` 规范化为等价的 `http/https`（默认值已改为 `https://localhost:3040,https://127.0.0.1:3040` 等示例）。TLS 客户端必须发送/配置精确 `https://host:port`；旧明文路径须显式配置 `http` 并使用 `YCALL_PLAINTEXT_BIND`。`ycall-server backup <新文件>` 同时备份数据库、`.files` 与 `.tls`；恢复必须三件套配套。**范围仅服务端**：客户端 SPKI pin 验证、旧客户端/Web 适配、独立文件端口/Welcome.file、屏幕共享、Challenge 签名与双 pin 轮换均未做；旧客户端/旧反代在本步后不能直接连接新 TLS 入口。
+
 2026-10-19 按最新架构基线核查：保留现有实现，不自研密码、可靠 UDP 或额外业务重试。
 
 | 路径 | 实际机制与边界 |
@@ -51,7 +61,7 @@
 | 语音 | WebRTC DTLS-SRTP，由锁定媒体库验证 SDP 证书指纹、派生密钥、媒体加密/完整性及 SRTP/SRTCP 防重放（栈默认窗口各 64 包）。服务端终止加密并重加密下行，不提供 E2EE。Opus 载荷不转码，RTP 头按下行身份及时序映射。 |
 | 反馈/恢复 | 保留 RTCP SR/RR、入站 TWCC 与 FEC/DTX 参数协商；不承诺 FEC 每包启用或已证明弱网收益。当前音频未配置 NACK；不一概禁用标准重传，也不将过期语音排进可靠重传队列。短暂断连等待原传输恢复，8 秒未恢复停止；完整 ICE restart 未实现，显式恢复重建语音。 |
 
-TLS 通常由部署者可信反向代理终止。浏览器到该入口使用 HTTPS/WSS；入口到通信/网站进程的现有示例使用回环或私有容器网络 HTTP/WS，属于部署者信任边界，不是再次 TLS 加密。上游跨不可信主机/网络时须配置 HTTPS 上游并验证证书；示例容器网络不自动等于端到端加密，UDP 媒体仍由各端 DTLS-SRTP 保护。禁止为连接方便关闭客户端证书验证或公开未加密后端入口。
+2026-12-27 起通信进程自身在 `YCALL_BIND` 终止 TLS 1.3，不再要求由部署者反向代理终止；TLS 入口的 HTTP/WS 客户端必须支持该自签证书的 SPKI 固定（客户端步骤待实施）。`YCALL_PLAINTEXT_BIND` 仅用于回环 legacy/测试，不得公开。UDP 媒体继续由既有 Noise nk 协议与 P-256 身份绑定保护，不经过 TLS 入口。禁止为连接方便关闭客户端验证或公开未加密入口。
 
 本轮新增真实 UDP 注入回归，在已认证同一源地址验证重复密文、篡改包和明文 RTP 不交付媒体、后续合法序号继续可用；错误证书指纹无法通过现有 12 秒传输等待且清理后无媒体交付，未承诺立即 Failed。SRTCP 默认保护由锁定源码核对，本轮未做单独注入。51 项通信/10 项网站 Rust、83 项 Web 回归及 Clippy、格式、类型/生产构建通过；重型负载未重跑，证据见 `target/ycall-baseline-*.log` 和计划顶部。
 
@@ -61,11 +71,11 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 
 ## 分别构建与运行
 
-当前命令、原数据路径、账号命令迁移及代理分流见 独立阶段指南。通信 TCP 3040 只提供 /api/ycall/ 控制/文件/健康接口；独立 ID 默认 TCP 3042 提供账号 API。Web 必须登录仍由客户端与 ID 校验，原生签名身份不依赖 ID 在线。
+当前命令、原数据路径、账号命令迁移及代理分流见 独立阶段指南。通信 TLS TCP 入口（示例 3040）只提供控制/文件接口；公网不再提供 health（回环 `YCALL_HEALTH_BIND` 单独提供最小响应）；独立 ID 默认 TCP 3042 提供账号 API。Web 必须登录仍由客户端与 ID 校验，原生签名身份不依赖 ID 在线。
 
 通信目录可独立构建 `cargo build --release --locked -p ycall-server`，不再生产链接账号 crate。运行时显式指定原 YCALL_DATABASE 绝对路径，默认相对运行目录；旧 YCALL_WEB_ENABLED 会提示移除并被忽略，账号恢复 CLI 明确提示运行 ycall-web，不打开任何数据。只有 ID 使用原账号库与主密钥；不存在进程配对协议。
 
-保留原 UDP 30500、媒体 IP/ICE、通信来源与准入密码配置。旧通信管理监听已移除，YCALL_ADMIN_* 残留值告警并忽略，不能重新启用 3041。不要因更换运行目录、默认端口或账号进程就创建新数据库或密钥。
+保留原 UDP 30500、媒体 IP/ICE、通信来源与准入密码配置。旧通信管理监听已移除，YCALL_ADMIN_* 残留值告警并忽略，不能重新启用 3041。TLS 默认示例控制端口仍为 3040、health 示例回环 3041；实际部署须改用非常用端口。不要因更换运行目录、默认端口或账号进程就创建新数据库或密钥。
 
 ## 通信管理员与一次性领取码
 
@@ -96,15 +106,18 @@ ycall-server recover-privilege-code
 ycall-server init-admin '<客户端身份公钥>'
 ycall-server set-password
 ycall-server open-admission
+ycall-server show-tls-fingerprint
+ycall-server renew-tls-cert
 ycall-server backup /不存在的新路径/ycall.sqlite3
 ```
 
 - recover-identity 持久恢复/新增指定公钥的通信管理员身份、解除该身份封禁并恢复业务权限；UID 不变，作废未领取码，其他身份/管理员/频道/文件保留，重新启动并连接后生效。不是临时环境覆盖，也不修改 ID 账号。
 - revoke-privilege-code 明确作废旧码并保留签发标记，重启不发码。recover-privilege-code 仅在尚无通信管理员时生成新码并永久作废旧码；已有管理员时拒绝，身份遗失应使用 recover-identity。
 - init-admin 仅用于首次公钥管理员初始化，存在管理员时拒绝替换。服务器准入密码与通信管理员身份分开管理，设置密码交互输入两次，新设或修改限 5–12 位数字或英文字母，可混合；已有密码继续按原哈希验证，不强制重置。
-- 备份前停止服务，目标数据库及同名 `.files` 目录必须不存在；保留通信数据库和已完成文件为一组。恢复也须同时还原两者。ID 原账号库、原 master.key 另行配套备份。禁止删除数据“重置”或为通过升级更换身份/密钥。
+- 备份前停止服务，目标数据库及同名 `.files`、`.tls` 目录必须不存在；保留通信数据库、已完成文件与 TLS 身份为一组。恢复顺序：把备份数据库与同名 `.files`、`.tls` 放到同一目标前缀，确保私钥权限 0600（Unix），再启动；缺任一项将按不完整/损坏身份拒绝启动。ID 原账号库、原 master.key 另行配套备份。禁止删除数据“重置”或为通过升级更换身份/密钥。
+- `show-tls-fingerprint` 读取现有 `<db>.tls/` 并只输出启动同款指纹行；`renew-tls-cert` 仅同 key 续签，不更换钥匙、不改变 SPKI；若 key 损坏/缺失拒绝，需先从备份恢复。首次启动前没有身份可显示，不能靠该命令生成新身份。私钥/证书文件损坏或失配时服务 fail closed。
 
-端口、证书、数据路径及进程资源上限由部署配置/Compose/主机管理；服务健康使用 /api/ycall/health，日志由主机/容器收集。详细媒体计数保留为进程内诊断接口和负载夹具，不重建管理 HTTP 路由。客户端业务设置继续受人数 20、防洪及文件传输的服务端硬上限约束。已接受的控制操作由工作任务持有至结束，断线/超时须先核对结果，不自动重复提交。
+端口、证书、数据路径及进程资源上限由部署配置/Compose/主机管理。服务健康只使用回环 `YCALL_HEALTH_BIND` 的 `/api/ycall/health`（明文、最小 `{"status":"ok"}`）；启动日志只输出 TLS 已启用与 SPKI 指纹，不打 IP、端口或私钥；其余日志由主机/容器收集。详细媒体计数保留为进程内诊断接口和负载夹具，不重建管理 HTTP 路由。客户端业务设置继续受人数 20、防洪及文件传输的服务端硬上限约束。已接受的控制操作由工作任务持有至结束，断线/超时须先核对结果，不自动重复提交。
 
 ## 频道文件
 
@@ -126,14 +139,14 @@ ycall-server backup /不存在的新路径/ycall.sqlite3
 
 ## Compose
 
-构建上下文仅为服务端目录，无 Node.js/Web 构建步骤。进入 `Ycall_Server/`，复制 `.env.example` 为 `.env.ycall`，设置实际 HTTPS 网页/服务来源及媒体公网 IP：
+构建上下文仅为服务端目录，无 Node.js/Web 构建步骤。进入 `Ycall_Server/`，复制 `.env.example` 为 `.env.ycall`，设置实际 HTTPS/WSS 来源、媒体公网 IP 及自己的非默认端口（示例 3040/3041/30500 仅为占位，部署须覆盖）：
 
 ```sh
 docker compose --env-file .env.ycall -f compose.yaml build
 docker compose --env-file .env.ycall -f compose.yaml up -d
 ```
 
-通信服务没有网页后台管理监听。移除旧 compose.admin.yaml 覆盖、3041 端口映射及 /admin/、/api/admin/ 反向代理，不将这些旧规则转发到 ID。通信 HTTPS/WSS 反代至通信端口，UDP 单独映射。旧部署实例由部署者备份后更新，本轮未操作真实服务。
+通信服务没有网页后台管理监听。移除旧 compose.admin.yaml 覆盖、3041 端口映射及 /admin/、/api/admin/ 反向代理，不将这些旧规则转发到 ID。`YCALL_BIND` 是 TLS 1.3 入口，Compose 只发布控制/文件 TCP 与媒体 UDP；`YCALL_HEALTH_BIND` 仅容器回环、不发布；`YCALL_CONTAINER_TLS_PORT` / `YCALL_CONTAINER_HEALTH_PORT` 可在 `.env.ycall` 改容器端口，`YCALL_HTTP_PORT` 改宿主发布端口。旧部署实例由部署者备份数据库+`.files`+`.tls` 后更新，本轮未操作真实服务。
 
 沿用现有部署时显式使用原 Compose 项目名和原 `site-data` 卷。新数据库为 `/app/data/ycall.sqlite3`，旧 TS 数据库与 `master.key` 不被打开。当前环境没有可用 Docker，Linux 构建/UDP/NAT/卷恢复/SIGTERM 仍待目标环境实机验证。
 
@@ -161,7 +174,7 @@ ID 使用 `../Ycall_id/compose.yaml`，可选管理监听使用该目录的 `com
 
 连接信息弹窗展示当前客户端的语音/控制上下行最近 1 s、1 min 速率及本次连接累计字节/包或消息数、当前语音 RTT/抖动/丢包估计和 getStats 实际 codec。每秒低开销采样，窗口边界插值估算；不足窗口按实际时长，重连/计数重置重建基线。缺失数据为“暂无数据”。停止语音时累计数保留最后一次成功采样，关闭前不足一秒的尾部可能未计入；这是采样统计，不是结算计费。语音仅 RTP 负载；控制仅 JSON WS 应用消息，不包含 TLS/TCP/WS 头或底层保活，不能冒充网卡总流量，RTT 不代表声音延迟。依据 [W3C getStats](https://www.w3.org/TR/webrtc-stats/)。
 
-服务端广播排队耗时、UDP 分流/队列丢弃、入口/确认队列丢弃及广播落后仅通过认证管理接口提供，不在公共健康接口暴露。排队时间指广播入队到调用转发前，不是全部内部排队或端到端延迟；不逐包打印诊断日志。UDP 丢弃是无匹配/校验失败/过大包/队列满/迟到数据及发送失败的合计，不等于网络丢包；广播与 UDP 计数为进程累计，入口/确认队列仅统计活动会话。媒体 socket 不可用时公共健康返回 503，但不暴露其他用户信息。
+服务端广播排队耗时、UDP 分流/队列丢弃、入口/确认队列丢弃及广播落后仅通过认证管理接口提供，不在回环健康接口暴露。排队时间指广播入队到调用转发前，不是全部内部排队或端到端延迟；不逐包打印诊断日志。UDP 丢弃是无匹配/校验失败/过大包/队列满/迟到数据及发送失败的合计，不等于网络丢包；广播与 UDP 计数为进程累计，入口/确认队列仅统计活动会话。媒体 socket 不可用时回环健康返回 503 `{"status":"media-unavailable"}`，但不暴露其他用户信息。
 
 ## 验证记录与未测项
 
@@ -245,7 +258,7 @@ Remove-Item Env:YCALL_LOAD_SECONDS, Env:YCALL_LOAD_REPORT
 - **语音 INFO 日志**：`voice_start`、`voice_ready`、`voice_roam`（脱敏 old/new peer）、`voice_idle_timeout`（30 s UDP 无有效包）、`voice_close`（`cause`：`voice_stop`/`control_closed`/`shutdown`/`ended`）。`stats` 计数中的 `expired`/`roams`/`codec_rejected` 仍来自原有 NativeUdp 计数器。
 - **周期统计**：`server stats interval_ms=... online=... voices=... forwarded_delta/total expired_delta/total roams_delta/total codec_rejected_delta/total ...`（另含 `rejected`/`limited`/`oversized`/`queue_drops`/`send_timeouts`/`peer_errors`/`auth_failures`/`control_timeouts`/`udp_idle_timeouts`/`broadcast_lagged` 等）；启动先打一行基线，之后按间隔输出，退出时停止。
 - **配置**：`YCALL_CONTROL_TIMEOUT_MS`（默认 30000；100..=600000）控制已认证控制连接的读超时；`YCALL_STATS_INTERVAL_MS`（默认 30000；`0` 关闭周期统计；10..=3600000）。见 `.env.example`。
-- **脱敏**：客户端地址统一为 IPv4 `/16` 前缀 + 端口（`a.b.*.*:port`）或 IPv6 `/32` + 端口；UID 只打前 8 位；不记录密码、频道密码、签名、公钥、文件 session token、权限码或完整错误字符串（只记 ErrorKind/OS 错误码）。启动监听日志只打端口，不打印服务器监听/公网地址。
+- **脱敏**：客户端地址统一为 IPv4 `/16` 前缀 + 端口（`a.b.*.*:port`）或 IPv6 `/32` + 端口；UID 只打前 8 位；不记录密码、频道密码、签名、公钥、文件 session token、权限码或完整错误字符串（只记 ErrorKind/OS 错误码）。启动监听日志只打端口，不打印服务器监听/公网地址。（此 2026-10 历史条目已被 2026-12-27 TLS 条目取代：启动只打 TLS 已启用与 SPKI 指纹，不打端口/IP。）
 - **测试**：`cargo test --offline` 覆盖 `observability` 单测（脱敏/关闭原因/统计 delta）、控制读超时日志、正常 peer close 日志、认证失败不泄密、周期统计任务日志；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`。
 - S1 提交时尚未实现 S2（`reconnect=true` 同 UID 接管/频道继承），已在下一节完成；控制读超时从 45 s 降为默认 30 s，可用上述环境变量回退。
 
