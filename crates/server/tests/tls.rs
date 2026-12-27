@@ -1,7 +1,11 @@
 use anyhow::Result;
 use axum::serve::ListenerExt;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use futures::StreamExt;
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use futures::{SinkExt, StreamExt};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, SignatureScheme};
@@ -22,6 +26,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::FromDer;
 use ycall_server::config::Config;
+use ycall_server::identity;
 use ycall_server::protocol::Event;
 use ycall_server::server::{router, App};
 use ycall_server::store::Store;
@@ -33,8 +38,8 @@ fn config(database: PathBuf) -> Config {
         plaintext_bind: None,
         health_bind: None,
         database,
-        origins: vec!["http://localhost:3040".into()],
-        server_origins: vec!["http://localhost:3040".into()],
+        origins: vec!["https://localhost:3040".into()],
+        server_origins: vec!["https://localhost:3040".into()],
         media_bind: "127.0.0.1".parse().unwrap(),
         media_public: None,
         media_port: 0,
@@ -479,10 +484,51 @@ async fn tls_listener_accepts_pinned_spki_and_keeps_connect_info_without_health(
     let Message::Text(text) = message else {
         panic!("expected text challenge");
     };
-    let Event::Challenge { server, .. } = serde_json::from_str(&text).unwrap() else {
+    let Event::Challenge { server, nonce, .. } = serde_json::from_str(&text).unwrap() else {
         panic!("expected challenge event");
     };
     assert_eq!(server, server_id);
+
+    // Authenticate over TLS WebSocket with the unchanged signed-challenge path;
+    // this exercises ConnectInfo and the normal control/auth router end to end.
+    let private = SigningKey::random(&mut rand::rngs::OsRng);
+    let public = STANDARD.encode(private.verifying_key().to_encoded_point(false).as_bytes());
+    let audience = "https://localhost:3040";
+    let signature: Signature =
+        private.sign(identity::challenge(&server, &nonce, audience).as_bytes());
+    socket
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "auth",
+                "version": 1,
+                "audience": audience,
+                "public_key": public,
+                "signature": STANDARD.encode(signature.to_bytes()),
+                "nickname": "tls-test",
+                "password": "",
+                "channel_password": "",
+                "reconnect": false,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(text) = message else {
+        panic!("expected welcome text");
+    };
+    assert!(
+        matches!(
+            serde_json::from_str::<Event>(&text).unwrap(),
+            Event::Welcome { .. }
+        ),
+        "expected welcome, got {text}"
+    );
     let _ = socket.close(None).await;
     drop(socket);
 
