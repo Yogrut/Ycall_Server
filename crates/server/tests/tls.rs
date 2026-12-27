@@ -190,10 +190,11 @@ fn identity_fails_closed_on_partial_corrupt_mismatched_or_wrong_san_files() {
     let error = TlsIdentity::load_or_generate(&first_db, &first_id).unwrap_err();
     assert!(error.to_string().contains("TLS 身份不完整"), "{error}");
     assert!(!cert_path(&first_db).exists());
-    // An explicit same-key renewal repairs only the certificate; the SPKI stays pinned.
-    let repaired = TlsIdentity::renew(&first_db, &first_id).unwrap();
-    assert_eq!(repaired.spki_sha256(), first.spki_sha256());
-    assert_eq!(std::fs::read(key_path(&first_db)).unwrap(), original_key);
+    // Same-key renewal also requires a valid current identity; it must not
+    // silently turn an incomplete/corrupt pair into a newly trusted pin.
+    assert!(TlsIdentity::renew(&first_db, &first_id).is_err());
+    assert!(!cert_path(&first_db).exists());
+    std::fs::write(cert_path(&first_db), &original_cert).unwrap();
 
     // Missing private key: serving fails closed and renewal cannot invent a new one.
     std::fs::remove_file(key_path(&first_db)).unwrap();

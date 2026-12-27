@@ -103,13 +103,12 @@ impl TlsIdentity {
 
     /// Reissue the certificate from the existing private key, extending it to
     /// ten years from now. The SPKI (and therefore every client pin) is
-    /// unchanged. The private key must exist and be valid; a missing or corrupt
-    /// certificate is replaced because this is an explicit administrator action.
+    /// unchanged. The current identity must validate first, so corrupt,
+    /// mismatched, incomplete, or expired files fail closed here too; use a
+    /// backup or an explicit new identity instead of silently repairing them.
     pub fn renew(database: &Path, server_id: &str) -> Result<Self> {
-        ensure_private_key_permissions(&key_path(database))?;
+        let _current = Self::load(database, server_id)?;
         let key_pem = read_required(&key_path(database), "TLS 私钥")?;
-        // Validate the private key before using it; never replace a corrupt key.
-        let _ = parse_private_key(&key_pem)?;
         let key_pair = KeyPair::from_pem(&key_pem).context("TLS 私钥无法用于证书续签")?;
         let cert_pem = issue_cert(&key_pair, server_id)?;
         create_identity_dir(&tls_root(database))?;

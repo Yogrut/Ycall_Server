@@ -48,7 +48,7 @@
 
 当前 `YCALL_BIND` 只监听 **TLS 1.3**（rustls 0.23 + ring + tokio-rustls 0.26；仅 TLS 1.3、ALPN `http/1.1`、禁用会话票据/恢复）；同一 TCP 端口继续提供 WS 控制与文件 HTTP。证书为 ECDSA P-256 自签、有效期 10 年，SAN URI `urn:ycall:server:<server_id>`；私钥与证书存 `<db>.tls/server.key`、`server.crt`，Unix 私钥 0600、目录 0700，Windows 使用用户私有目录（不强改 ACL）。首次 `serve` 生成，之后复用；key/cert 不匹配、损坏、SAN 与当前 `server_id` 不符或只存在其中一侧时启动失败，不自动重建。
 
-SPKI SHA-256 指纹为证书公钥 DER 的 SHA-256（base64url 无补零，43 字符）。启动日志只打印 `TLS 已启用；SPKI SHA-256 指纹：<指纹>`；`ycall-server show-tls-fingerprint` 输出同一行且不生成/不监听；`ycall-server renew-tls-cert` 用现有私钥重签 10 年证书，**SPKI/指纹不变**（不是换 key；换 key 的双 pin 流程未在本步实施）。`YCALL_PLAINTEXT_BIND` 为默认关闭的回环-only 明文 legacy 监听（控制 WS + 文件，无 health，非回环启动失败）；`YCALL_HEALTH_BIND` 为默认关闭的回环-only 明文 health 监听，只返回 `{"status":"ok"}`（媒体不健康为 503 `{"status":"media-unavailable"}`）；公网 TLS 端口不再提供 `/api/ycall/health`（404）或其他返回服务名的无鉴权接口。Dockerfile 示例设置回环 health 并由 HEALTHCHECK 读取 `${YCALL_HEALTH_BIND}`；Compose 不发布该端口。
+SPKI SHA-256 指纹为证书公钥 DER 的 SHA-256（base64url 无补零，43 字符）。启动日志只打印 `TLS 已启用；SPKI SHA-256 指纹：<指纹>`；`ycall-server show-tls-fingerprint` 输出同一行且不生成/不监听；`ycall-server renew-tls-cert` 仅在现有 key/cert 对通过校验后用现有私钥重签 10 年证书，**SPKI/指纹不变**（不是换 key；换 key 的双 pin 流程未在本步实施；损坏/失配/缺失同样拒绝，不自动修复）。`YCALL_PLAINTEXT_BIND` 为默认关闭的回环-only 明文 legacy 监听（控制 WS + 文件，无 health，非回环启动失败）；`YCALL_HEALTH_BIND` 为默认关闭的回环-only 明文 health 监听，只返回 `{"status":"ok"}`（媒体不健康为 503 `{"status":"media-unavailable"}`）；公网 TLS 端口不再提供 `/api/ycall/health`（404）或其他返回服务名的无鉴权接口。Dockerfile 示例设置回环 health 并由 HEALTHCHECK 读取 `${YCALL_HEALTH_BIND}`；Compose 不发布该端口。
 
 `YCALL_ALLOWED_ORIGINS` / `YCALL_SERVER_ORIGINS` 现在接受 `http|https|ws|wss`，其中 `ws/wss` 规范化为等价的 `http/https`（默认值已改为 `https://localhost:3040,https://127.0.0.1:3040` 等示例）。TLS 客户端必须发送/配置精确 `https://host:port`；旧明文路径须显式配置 `http` 并使用 `YCALL_PLAINTEXT_BIND`。`ycall-server backup <新文件>` 同时备份数据库、`.files` 与 `.tls`；恢复必须三件套配套。**范围仅服务端**：客户端 SPKI pin 验证、旧客户端/Web 适配、独立文件端口/Welcome.file、屏幕共享、Challenge 签名与双 pin 轮换均未做；旧客户端/旧反代在本步后不能直接连接新 TLS 入口。
 
@@ -115,7 +115,7 @@ ycall-server backup /不存在的新路径/ycall.sqlite3
 - revoke-privilege-code 明确作废旧码并保留签发标记，重启不发码。recover-privilege-code 仅在尚无通信管理员时生成新码并永久作废旧码；已有管理员时拒绝，身份遗失应使用 recover-identity。
 - init-admin 仅用于首次公钥管理员初始化，存在管理员时拒绝替换。服务器准入密码与通信管理员身份分开管理，设置密码交互输入两次，新设或修改限 5–12 位数字或英文字母，可混合；已有密码继续按原哈希验证，不强制重置。
 - 备份前停止服务，目标数据库及同名 `.files`、`.tls` 目录必须不存在；保留通信数据库、已完成文件与 TLS 身份为一组。恢复顺序：把备份数据库与同名 `.files`、`.tls` 放到同一目标前缀，确保私钥权限 0600（Unix），再启动；缺任一项将按不完整/损坏身份拒绝启动。ID 原账号库、原 master.key 另行配套备份。禁止删除数据“重置”或为通过升级更换身份/密钥。
-- `show-tls-fingerprint` 读取现有 `<db>.tls/` 并只输出启动同款指纹行；`renew-tls-cert` 仅同 key 续签，不更换钥匙、不改变 SPKI；若 key 损坏/缺失拒绝，需先从备份恢复。首次启动前没有身份可显示，不能靠该命令生成新身份。私钥/证书文件损坏或失配时服务 fail closed。
+- `show-tls-fingerprint` 读取现有 `<db>.tls/` 并只输出启动同款指纹行；`renew-tls-cert` 仅在现有 key/cert 对通过校验时同 key 续签，不更换钥匙、不改变 SPKI；任何 key/cert 缺失、损坏或失配都拒绝，不自动修复，需先从备份恢复（或显式放弃旧身份重新生成新 pin）。首次启动前没有身份可显示，不能靠该命令生成新身份。私钥/证书文件损坏或失配时服务 fail closed。
 
 端口、证书、数据路径及进程资源上限由部署配置/Compose/主机管理。服务健康只使用回环 `YCALL_HEALTH_BIND` 的 `/api/ycall/health`（明文、最小 `{"status":"ok"}`）；启动日志只输出 TLS 已启用与 SPKI 指纹，不打 IP、端口或私钥；其余日志由主机/容器收集。详细媒体计数保留为进程内诊断接口和负载夹具，不重建管理 HTTP 路由。客户端业务设置继续受人数 20、防洪及文件传输的服务端硬上限约束。已接受的控制操作由工作任务持有至结束，断线/超时须先核对结果，不自动重复提交。
 
