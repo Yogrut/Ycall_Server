@@ -29,6 +29,11 @@ rpassword = "7"
 image = { version = "=0.25.8", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 snow = { version = "=0.10.0", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
 zeroize = "1"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+x509-parser = { version = "=0.18.1", features = ["verify"] }
+time = "=0.3.55"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["process", "test-util"] }
