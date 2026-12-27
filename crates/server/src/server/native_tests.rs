@@ -90,6 +90,8 @@ async fn fixture() -> (tempfile::TempDir, Arc<App>) {
     let app = App::new(
         Config {
             bind: "127.0.0.1:0".parse().unwrap(),
+            plaintext_bind: None,
+            health_bind: None,
             database: path,
             origins: vec!["http://localhost:3040".into()],
             server_origins: vec!["http://localhost:3040".into()],

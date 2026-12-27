@@ -13,7 +13,7 @@ use ycall_server::{
     config::Config,
     identity,
     protocol::{Command, Event, Permissions},
-    server::{diagnostics, router, spawn_stats_task, App},
+    server::{diagnostics, health_router, router, spawn_stats_task, App},
     store::{AdminActor, Store},
 };
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -987,16 +987,34 @@ async fn communication_exposes_no_panel_routes_and_still_authenticates() {
             404
         );
     }
+    // The public/control router no longer exposes any health endpoint.
+    assert_eq!(
+        http.get(format!("{origin}/api/ycall/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    // Health is a separate loopback listener with a minimal status-only body.
+    let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_addr = health_listener.local_addr().unwrap();
+    let health_app = app.clone();
+    let health_task = tokio::spawn(async move {
+        axum::serve(health_listener, health_router(health_app))
+            .await
+            .unwrap()
+    });
     let health = http
-        .get(format!("{origin}/api/ycall/health"))
+        .get(format!("http://{health_addr}/api/ycall/health"))
         .send()
         .await
         .unwrap()
         .json::<serde_json::Value>()
         .await
         .unwrap();
-    assert_eq!(health["status"], "ok");
-    assert!(health.get("forwarded_packets").is_none());
+    assert_eq!(health, serde_json::json!({"status": "ok"}));
+    health_task.abort();
     let (private, public) = key();
     let (mut socket, reply) = login(&url, &private, &public, "").await;
     assert!(matches!(reply, Event::Welcome { .. }));
@@ -1714,6 +1732,8 @@ async fn start_with(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         bind: listener.local_addr().unwrap(),
+        plaintext_bind: None,
+        health_bind: None,
         database: "unused".into(),
         origins: vec!["http://localhost:3040".into()],
         server_origins: vec![format!("http://{}", listener.local_addr().unwrap())],

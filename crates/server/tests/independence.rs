@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::{SinkExt, StreamExt};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde_json::Value;
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use ycall_server::{
@@ -12,6 +12,13 @@ use ycall_server::{
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+fn reserve_loopback_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
 struct Fixture {
     dir: tempfile::TempDir,
     key: SigningKey,
@@ -58,12 +65,20 @@ impl Fixture {
         }
     }
     fn command(&self) -> tokio::process::Command {
+        let tls_port = reserve_loopback_tcp_port();
+        let plaintext_port = reserve_loopback_tcp_port();
+        let health_port = reserve_loopback_tcp_port();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycall-server"));
         command
             .env_clear()
             .current_dir(self.dir.path())
             .env("YCALL_DATABASE", self.dir.path().join("voice.sqlite3"))
-            .env("YCALL_BIND", "127.0.0.1:0")
+            .env("YCALL_BIND", format!("127.0.0.1:{tls_port}"))
+            .env(
+                "YCALL_PLAINTEXT_BIND",
+                format!("127.0.0.1:{plaintext_port}"),
+            )
+            .env("YCALL_HEALTH_BIND", format!("127.0.0.1:{health_port}"))
             .env("YCALL_ADMIN_ENABLED", "true")
             .env("YCALL_ADMIN_BIND", "not-a-listener")
             .env("YCALL_ADMIN_ORIGINS", "not-an-origin")
@@ -104,8 +119,18 @@ impl Fixture {
         }
         command
     }
-    async fn start(&self, legacy: Option<&str>) -> (tokio::process::Child, String) {
+    async fn start(&self, legacy: Option<&str>) -> (tokio::process::Child, String, String) {
+        let tls_port = reserve_loopback_tcp_port();
+        let plaintext_port = reserve_loopback_tcp_port();
+        let health_port = reserve_loopback_tcp_port();
         let mut command = self.command();
+        command
+            .env("YCALL_BIND", format!("127.0.0.1:{tls_port}"))
+            .env(
+                "YCALL_PLAINTEXT_BIND",
+                format!("127.0.0.1:{plaintext_port}"),
+            )
+            .env("YCALL_HEALTH_BIND", format!("127.0.0.1:{health_port}"));
         command.arg("serve");
         if let Some(value) = legacy {
             command.env("YCALL_WEB_ENABLED", value);
@@ -122,19 +147,10 @@ impl Fixture {
         }
         let mut child = command.spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let address = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while let Some(line) = lines.next_line().await.unwrap() {
-                if line.contains("Ycall communication listener ready") {
-                    let port = line
-                        .split("port=")
-                        .nth(1)
-                        .unwrap()
-                        .split_whitespace()
-                        .next()
-                        .unwrap()
-                        .parse::<u16>()
-                        .unwrap();
-                    return SocketAddr::from(([127, 0, 0, 1], port));
+                if line.contains("TLS 已启用") {
+                    return;
                 }
             }
             let mut error = String::new();
@@ -149,7 +165,11 @@ impl Fixture {
         })
         .await
         .unwrap();
-        (child, format!("http://{address}"))
+        (
+            child,
+            format!("http://127.0.0.1:{plaintext_port}"),
+            format!("http://127.0.0.1:{health_port}"),
+        )
     }
     async fn login(&self, base: &str) -> (Socket, String) {
         let (mut socket, _) =
@@ -229,14 +249,22 @@ async fn communication_runs_without_id_and_ignores_obsolete_account_configuratio
         .into_iter()
         .enumerate()
     {
-        let (mut child, base) = fixture.start(legacy).await;
+        let (mut child, base, health_base) = fixture.start(legacy).await;
+        assert_eq!(
+            http.get(format!("{health_base}/api/ycall/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
         assert_eq!(
             http.get(format!("{base}/api/ycall/health"))
                 .send()
                 .await
                 .unwrap()
                 .status(),
-            200
+            404
         );
         for path in [
             "/api/health",
@@ -432,7 +460,7 @@ async fn fresh_start_delivers_code_after_initialization_and_restart_does_not_rep
                     code = Some(value.to_owned());
                 }
                 pending |= line.contains("服务器管理员尚未领取");
-                if line.contains("Ycall communication listener ready") {
+                if line.contains("TLS 已启用") {
                     return (code, pending);
                 }
             }

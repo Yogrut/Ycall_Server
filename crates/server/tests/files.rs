@@ -36,6 +36,8 @@ struct Fixture {
 fn config(path: std::path::PathBuf, origin: String) -> Config {
     Config {
         bind: "127.0.0.1:0".parse().unwrap(),
+        plaintext_bind: None,
+        health_bind: None,
         database: path,
 
         origins: vec!["http://localhost:5173".into()],

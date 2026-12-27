@@ -1,11 +1,13 @@
 use anyhow::{bail, Context, Result};
+use axum::serve::ListenerExt;
 use std::future::IntoFuture;
 use std::io::{self, Write};
 use ycall_server::{
     config::Config,
     protocol,
-    server::{router, App},
+    server::{health_router, router, App},
     store::Store,
+    tls::{TlsIdentity, TlsListener},
 };
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -57,8 +59,9 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         None => {},
         Some("serve" | "recover-privilege-code" | "revoke-privilege-code" | "set-password" | "open-admission") if args.len() == 1 => {},
+        Some("show-tls-fingerprint" | "renew-tls-cert") if args.len() == 1 => {},
         Some("backup" | "init-admin" | "recover-identity") if args.len() == 2 => {},
-        _ => bail!("命令：serve / recover-identity <公钥> / recover-privilege-code / revoke-privilege-code / init-admin <公钥> / set-password / open-admission / backup <新文件>"),
+        _ => bail!("命令：serve / show-tls-fingerprint / renew-tls-cert / recover-identity <公钥> / recover-privilege-code / revoke-privilege-code / init-admin <公钥> / set-password / open-admission / backup <新文件>"),
     }
     let config = Config::load()?;
     if args.first().is_some_and(|s| s == "backup") {
@@ -68,8 +71,18 @@ async fn main() -> Result<()> {
                 .context("用法：ycall-server backup <不存在的新文件>")?,
         );
         tokio::task::spawn_blocking(move || Store::backup(&source, &destination)).await??;
-        println!("Ycall 通信库与已完成频道文件备份已完成；恢复时保持数据库和同名 .files 目录配套。网站账号库/主密钥及旧浏览器身份另行保留。");
+        println!("Ycall 通信库、已完成频道文件与 TLS 身份备份已完成；恢复时保持数据库和同名 .files、.tls 目录配套。网站账号库/主密钥及旧浏览器身份另行保留。");
         return Ok(());
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("show-tls-fingerprint" | "renew-tls-cert")
+    ) && !config
+        .database
+        .try_exists()
+        .context("无法检查通信数据库是否存在")?
+    {
+        bail!("通信数据库不存在；请先运行 serve 生成 TLS 身份");
     }
     let store = Store::open(&config.database)?;
     match args.first().map(String::as_str) {
@@ -113,18 +126,51 @@ async fn main() -> Result<()> {
             println!("准入已改为开放加入，仍须身份签名认证");
             return Ok(());
         }
+        Some("show-tls-fingerprint") => {
+            let server_id = store.server_id().await?;
+            let identity = TlsIdentity::load(&config.database, &server_id)?;
+            println!("{}", identity.fingerprint_line());
+            return Ok(());
+        }
+        Some("renew-tls-cert") => {
+            let server_id = store.server_id().await?;
+            let identity = TlsIdentity::renew(&config.database, &server_id)?;
+            println!("{}", identity.fingerprint_line());
+            return Ok(());
+        }
         Some("serve") | None => {}
         _ => {
-            bail!("命令：serve / recover-identity <公钥> / recover-privilege-code / revoke-privilege-code / init-admin <公钥> / set-password / open-admission / backup <新文件> / export-types")
+            bail!("命令：serve / show-tls-fingerprint / renew-tls-cert / recover-identity <公钥> / recover-privilege-code / revoke-privilege-code / init-admin <公钥> / set-password / open-admission / backup <新文件> / export-types")
         }
     }
     if std::env::var_os("YCALL_WEB_ENABLED").is_some() {
         tracing::warn!("YCALL_WEB_ENABLED 已移除并忽略；通信进程不加载账号服务，请独立运行 Ycall ID（ycall-web）");
     }
     let stats_interval = ycall_server::config::stats_interval_from_env()?;
-    let control = tokio::net::TcpListener::bind(config.bind)
+    let server_id = store.server_id().await?;
+    let identity = TlsIdentity::load_or_generate(&config.database, &server_id)?;
+    let tls = TlsListener::bind(config.bind, identity.server_config()?)
         .await
-        .with_context(|| format!("通信 TCP 监听失败（端口 {}）", config.bind.port()))?;
+        .context("通信 TLS 监听失败")?
+        // axum provides ConnectInfo for custom listeners through TapIo; the
+        // listener's Addr is the real TCP peer SocketAddr captured before TLS.
+        .tap_io(|_| {});
+    let plaintext = match config.plaintext_bind {
+        Some(bind) => Some(
+            tokio::net::TcpListener::bind(bind)
+                .await
+                .context("回环明文监听失败")?,
+        ),
+        None => None,
+    };
+    let health = match config.health_bind {
+        Some(bind) => Some(
+            tokio::net::TcpListener::bind(bind)
+                .await
+                .context("回环健康监听失败")?,
+        ),
+        None => None,
+    };
     let app = App::new(config, store).await?;
     // Do not consume the first-start issuance before media/files initialization succeeds.
     if let Some(code) = app.store.bootstrap_privilege_code().await? {
@@ -134,19 +180,41 @@ async fn main() -> Result<()> {
     let mut services = tokio::task::JoinSet::new();
     let stats_task = stats_interval
         .map(|interval| ycall_server::server::spawn_stats_task(app.clone(), interval));
-    tracing::info!(
-        port = control.local_addr()?.port(),
-        "Ycall communication listener ready"
-    );
     let token = app.shutdown.clone();
     services.spawn(
         axum::serve(
-            control,
-            routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            tls,
+            routes
+                .clone()
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(token.cancelled_owned())
+        .with_graceful_shutdown(token.clone().cancelled_owned())
         .into_future(),
     );
+    if let Some(plaintext) = plaintext {
+        services.spawn(
+            axum::serve(
+                plaintext,
+                routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(token.clone().cancelled_owned())
+            .into_future(),
+        );
+    }
+    if let Some(health) = health {
+        services.spawn(
+            axum::serve(health, health_router(app.clone()))
+                .with_graceful_shutdown(token.clone().cancelled_owned())
+                .into_future(),
+        );
+    }
+    // Startup log deliberately carries only the TLS state and fingerprint; the
+    // same line is printed by `show-tls-fingerprint`. No IP, port, or key data.
+    {
+        let mut output = io::stdout().lock();
+        writeln!(output, "{}", identity.fingerprint_line())?;
+        output.flush()?;
+    }
     let first = tokio::select! { result=services.join_next()=>result, _=shutdown()=>None, _=app.shutdown.cancelled()=>None };
     let drained = app.drain().await;
     let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {

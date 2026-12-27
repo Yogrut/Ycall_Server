@@ -725,9 +725,18 @@ async fn emit_priority(hub: &Hub, uid: &str, channel: &str, enabled: bool) {
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
-        .route("/api/ycall/health", get(health))
         .route("/api/ycall/ws", get(upgrade))
         .merge(files::routes(&app))
+        .layer(axum::middleware::map_response(security_headers))
+        .with_state(app)
+}
+
+/// Loopback-only health listener router. It is never merged into the public
+/// control/file router and returns only a minimal status (no service name,
+/// protocol version, counters, or other unauthenticated details).
+pub fn health_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/api/ycall/health", get(health))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(app)
 }
@@ -752,9 +761,7 @@ async fn health(State(app): State<Arc<App>>) -> impl IntoResponse {
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        axum::Json(
-            serde_json::json!({"protocol":VERSION,"service":"Ycall","status":if healthy {"ok"} else {"media-unavailable"}}),
-        ),
+        axum::Json(serde_json::json!({"status":if healthy {"ok"} else {"media-unavailable"}})),
     )
 }
 /// In-process diagnostics for embedding and isolated load tests; no network administration route.
@@ -2041,6 +2048,8 @@ mod tests {
             .unwrap();
         let config = Config {
             bind: "127.0.0.1:0".parse().unwrap(),
+            plaintext_bind: None,
+            health_bind: None,
             database: path,
 
             origins: vec!["http://localhost:3040".into()],

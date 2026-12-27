@@ -199,7 +199,6 @@ impl NativeUdp {
             }
             stopped.cancel();
         });
-        tracing::info!(port = address.port(), "Ycall native UDP listener ready");
         Ok(Self {
             socket,
             address,
