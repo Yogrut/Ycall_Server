@@ -9,6 +9,8 @@ pub struct Permissions {
     pub speak: bool,
     pub text: bool,
     #[serde(default)]
+    pub attach_files: bool,
+    #[serde(default)]
     pub upload: bool,
     #[serde(default)]
     pub download: bool,
@@ -20,6 +22,7 @@ impl Default for Permissions {
         Self {
             speak: true,
             text: false,
+            attach_files: false,
             upload: false,
             download: false,
             delete_files: false,

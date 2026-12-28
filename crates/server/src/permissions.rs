@@ -29,6 +29,7 @@ pub enum Capability {
     SetPriority,
     ReadMessages,
     Text,
+    AttachFiles,
     ServerText,
     ListFiles,
     Upload,
@@ -66,6 +67,7 @@ pub const ALL: &[Capability] = &[
     SetPriority,
     ReadMessages,
     Text,
+    AttachFiles,
     ServerText,
     ListFiles,
     Upload,
@@ -186,6 +188,7 @@ impl AccessState {
         Permissions {
             speak: self.can(Speak, Some(channel)),
             text: self.can(Text, Some(channel)),
+            attach_files: self.can(AttachFiles, Some(channel)),
             upload: self.can(Upload, Some(channel)),
             download: self.can(Download, Some(channel)),
             delete_files: self.can(DeleteFiles, Some(channel)),
@@ -278,6 +281,41 @@ pub(crate) fn migrate_guests(db: &Connection) -> Result<()> {
         "UPDATE config SET value=?1 WHERE key='permission_defaults'",
         [serde_json::to_string(&d)?],
     )?;
+    Ok(())
+}
+pub(crate) fn migrate_attachment_permission(db: &Connection) -> Result<()> {
+    let rows = db
+        .prepare("SELECT id,capabilities FROM permission_groups ORDER BY id")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, encoded) in rows {
+        // The protected admin group already projects ALL dynamically; never
+        // rewrite its stored value. Preserve retired/unknown raw strings on
+        // every other row and only append the new grants required by v16.
+        if id == ADMIN {
+            continue;
+        }
+        let mut capabilities: Vec<String> = serde_json::from_str(&encoded)?;
+        let had_text = capabilities.iter().any(|cap| cap == "text");
+        let mut changed = false;
+        if id == SERVER_GUEST && !had_text {
+            capabilities.push("text".into());
+            changed = true;
+        }
+        // A group that could already send text could already attach files
+        // before v16. Adding the new capability preserves that ability; groups
+        // that did not have Text stay at the documented default (off).
+        if had_text && !capabilities.iter().any(|cap| cap == "attach_files") {
+            capabilities.push("attach_files".into());
+            changed = true;
+        }
+        if changed {
+            db.execute(
+                "UPDATE permission_groups SET capabilities=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&capabilities)?],
+            )?;
+        }
+    }
     Ok(())
 }
 fn builtin(id: &str) -> bool {
@@ -1179,6 +1217,7 @@ mod tests {
         let old_grants = Permissions {
             speak: true,
             text: true,
+            attach_files: false,
             upload: true,
             download: true,
             delete_files: true,
@@ -1209,12 +1248,14 @@ mod tests {
             .is_none());
         let newcomer = identity(&store).await;
         let old_access = store.access(existing.clone()).await.unwrap();
-        assert!(!old_access.can(Text, Some("lobby")));
+        // Text now comes from the default server-guests group, not the retired
+        // direct bits; Upload/DeleteFiles remain direct-grant-only and inert.
+        assert!(old_access.can(Text, Some("lobby")));
         assert!(!old_access.can(Upload, Some("lobby")));
         assert!(!old_access.can(DeleteFiles, Some("lobby")));
         let access = store.access(newcomer.clone()).await.unwrap();
         assert!(access.can(Speak, Some("lobby")) && access.can(Download, Some("lobby")));
-        assert!(!access.can(Text, Some("lobby")) && !access.can(Upload, Some("lobby")));
+        assert!(access.can(Text, Some("lobby")) && !access.can(Upload, Some("lobby")));
         assert!(access.sources.iter().all(|s| s.id != "direct"));
         store
             .save_group(
@@ -1572,7 +1613,7 @@ mod tests {
         assert_eq!(member.default_group, CHANNEL_GUEST);
         let access = store.access(uid.clone()).await.unwrap();
         for cap in ALL {
-            let expected = BASIC.contains(cap) || matches!(cap, Speak | Download);
+            let expected = BASIC.contains(cap) || matches!(cap, Speak | Download | Text);
             assert_eq!(access.can(*cap, Some("lobby")), expected, "{cap:?}");
         }
         assert!(!access.admin);
@@ -1746,8 +1787,473 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
+            16
+        );
+    }
+    #[tokio::test]
+    async fn v15_attachment_migration_preserves_users_and_adds_text_attach_rules() {
+        use std::collections::BTreeMap;
+        fn caps_json(caps: &[&str]) -> String {
+            serde_json::to_string(&caps.iter().map(|c| c.to_string()).collect::<Vec<_>>()).unwrap()
+        }
+        fn set_caps(db: &Connection, id: &str, caps: &str) {
+            db.execute(
+                "UPDATE permission_groups SET capabilities=?2 WHERE id=?1",
+                params![id, caps],
+            )
+            .unwrap();
+        }
+        fn raw_groups(db: &Connection) -> BTreeMap<String, String> {
+            db.prepare("SELECT id,capabilities FROM permission_groups ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        }
+        fn rows(db: &Connection, sql: &str) -> Vec<String> {
+            db.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        }
+        fn matrix(access: &AccessState) -> Vec<bool> {
+            ALL.iter()
+                .map(|cap| access.can(*cap, Some("lobby")))
+                .collect()
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v15-permissions.db");
+        let store = Store::open(&path).unwrap();
+        let key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let admin = store
+            .init_admin(STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes()))
+            .await
+            .unwrap();
+        for (kind, name, capabilities) in [
+            (
+                GroupKind::Server,
+                "legacy text",
+                vec![ViewChannel, Text, Upload],
+            ),
+            (
+                GroupKind::Channel,
+                "legacy text channel",
+                vec![ViewChannel, Text],
+            ),
+            (GroupKind::Server, "legacy files", vec![ViewChannel, Upload]),
+        ] {
+            store
+                .save_group(
+                    AdminActor::Local,
+                    GroupInput {
+                        id: None,
+                        kind,
+                        name: name.into(),
+                        capabilities,
+                        assignable: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let config = store.permission_config(AdminActor::Local).await.unwrap();
+        let find = |kind: GroupKind, name: &str| {
+            config
+                .groups
+                .iter()
+                .find(|g| g.kind == kind && g.name == name)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let legacy_text = find(GroupKind::Server, "legacy text");
+        let legacy_text_channel = find(GroupKind::Channel, "legacy text channel");
+        let legacy_files = find(GroupKind::Server, "legacy files");
+        let guest = identity(&store).await;
+        let server_text_user = identity(&store).await;
+        store
+            .assign_server_groups(
+                AdminActor::Local,
+                server_text_user.clone(),
+                vec![legacy_text.clone()],
+            )
+            .await
+            .unwrap();
+        let channel_text_user = identity(&store).await;
+        store
+            .assign_server_groups(
+                AdminActor::Local,
+                channel_text_user.clone(),
+                vec!["server-members".into()],
+            )
+            .await
+            .unwrap();
+        store
+            .assign_channel_group(
+                AdminActor::Local,
+                channel_text_user.clone(),
+                "lobby".into(),
+                Some(legacy_text_channel.clone()),
+            )
+            .await
+            .unwrap();
+        let no_text_user = identity(&store).await;
+        store
+            .assign_server_groups(
+                AdminActor::Local,
+                no_text_user.clone(),
+                vec!["server-members".into()],
+            )
+            .await
+            .unwrap();
+        let server_id = store.server_id().await.unwrap();
+        drop(store);
+
+        let db = Connection::open(&path).unwrap();
+        let old_all: Vec<String> = ALL
+            .iter()
+            .filter(|cap| **cap != AttachFiles)
+            .map(|cap| {
+                serde_json::to_value(*cap)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let admin_caps = serde_json::to_string(&old_all).unwrap();
+        set_caps(&db, ADMIN, &admin_caps);
+        set_caps(
+            &db,
+            SERVER_GUEST,
+            &caps_json(&[
+                "view_channel",
+                "subscribe",
+                "join_voice",
+                "read_messages",
+                "list_files",
+                "download",
+            ]),
+        );
+        set_caps(&db, CHANNEL_GUEST, &caps_json(&["speak"]));
+        set_caps(&db, "server-members", "[]");
+        set_caps(
+            &db,
+            "channel-members",
+            &caps_json(&[
+                "view_channel",
+                "subscribe",
+                "join_voice",
+                "read_messages",
+                "list_files",
+            ]),
+        );
+        set_caps(
+            &db,
+            "channel-creators",
+            &caps_json(&[
+                "view_channel",
+                "subscribe",
+                "join_voice",
+                "read_messages",
+                "list_files",
+                "speak",
+                "edit_name",
+                "edit_description",
+                "edit_password",
+            ]),
+        );
+        set_caps(
+            &db,
+            &legacy_text,
+            &caps_json(&["view_channel", "text", "upload"]),
+        );
+        set_caps(
+            &db,
+            &legacy_text_channel,
+            &caps_json(&["view_channel", "text", "move_members", "edit_capacity"]),
+        );
+        set_caps(&db, &legacy_files, &caps_json(&["view_channel", "upload"]));
+
+        let users = [
+            ("admin", admin.clone()),
+            ("guest", guest.clone()),
+            ("server_text_user", server_text_user.clone()),
+            ("channel_text_user", channel_text_user.clone()),
+            ("no_text_user", no_text_user.clone()),
+        ];
+        let before_states: Vec<(String, String, AccessState)> = users
+            .iter()
+            .map(|(name, uid)| ((*name).to_owned(), uid.clone(), state(&db, uid).unwrap()))
+            .collect();
+        let before_groups = raw_groups(&db);
+        let identities_before = rows(
+            &db,
+            "SELECT uid||':'||public_key||':'||admin FROM identities ORDER BY uid",
+        );
+        let server_members_before = rows(
+            &db,
+            "SELECT uid||':'||group_id FROM server_group_members ORDER BY uid,group_id",
+        );
+        let channel_members_before = rows(
+            &db,
+            "SELECT uid||':'||channel||':'||group_id FROM channel_group_members ORDER BY uid,channel",
+        );
+        let channels_before = rows(
+            &db,
+            "SELECT id||':'||name||':'||kind||':'||lifetime FROM channels ORDER BY position,rowid",
+        );
+        let defaults_before = rows(
+            &db,
+            "SELECT value FROM config WHERE key='permission_defaults'",
+        );
+        db.pragma_update(None, "user_version", 15).unwrap();
+        drop(db);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.server_id().await.unwrap(), server_id);
+        let after_raw = store.call(|db| Ok(raw_groups(db))).await.unwrap();
+        let expected = |caps: &[&str]| caps_json(caps);
+        assert_eq!(after_raw[ADMIN], before_groups[ADMIN]);
+        assert_eq!(
+            after_raw[&legacy_text],
+            expected(&["view_channel", "text", "upload", "attach_files"])
+        );
+        assert_eq!(
+            after_raw[&legacy_text_channel],
+            expected(&[
+                "view_channel",
+                "text",
+                "move_members",
+                "edit_capacity",
+                "attach_files"
+            ])
+        );
+        assert_eq!(after_raw[&legacy_files], before_groups[&legacy_files]);
+        assert_eq!(
+            after_raw[SERVER_GUEST],
+            expected(&[
+                "view_channel",
+                "subscribe",
+                "join_voice",
+                "read_messages",
+                "list_files",
+                "download",
+                "text"
+            ])
+        );
+        assert_eq!(after_raw[CHANNEL_GUEST], expected(&["speak"]));
+        for unchanged in ["server-members", "channel-members", "channel-creators"] {
+            assert_eq!(
+                after_raw[unchanged], before_groups[unchanged],
+                "{unchanged}"
+            );
+        }
+        assert_eq!(
+            store
+                .call(|db| Ok(rows(
+                    db,
+                    "SELECT uid||':'||group_id FROM server_group_members ORDER BY uid,group_id"
+                )))
+                .await
+                .unwrap(),
+            server_members_before
+        );
+        assert_eq!(
+            store
+                .call(|db| Ok(rows(
+                    db,
+                    "SELECT uid||':'||channel||':'||group_id FROM channel_group_members ORDER BY uid,channel"
+                )))
+                .await
+                .unwrap(),
+            channel_members_before
+        );
+        assert_eq!(
+            store
+                .call(|db| Ok(rows(
+                    db,
+                    "SELECT uid||':'||public_key||':'||admin FROM identities ORDER BY uid"
+                )))
+                .await
+                .unwrap(),
+            identities_before
+        );
+        assert_eq!(
+            store
+                .call(|db| Ok(rows(
+                    db,
+                    "SELECT id||':'||name||':'||kind||':'||lifetime FROM channels ORDER BY position,rowid"
+                )))
+                .await
+                .unwrap(),
+            channels_before
+        );
+        assert_eq!(
+            store
+                .call(|db| Ok(rows(
+                    db,
+                    "SELECT value FROM config WHERE key='permission_defaults'"
+                )))
+                .await
+                .unwrap(),
+            defaults_before
+        );
+        assert_eq!(
+            store
+                .permission_config(AdminActor::Local)
+                .await
+                .unwrap()
+                .defaults
+                .server,
+            SERVER_GUEST
+        );
+
+        let text_index = ALL.iter().position(|cap| *cap == Text).unwrap();
+        let attach_index = ALL.iter().position(|cap| *cap == AttachFiles).unwrap();
+        for (name, uid, before) in &before_states {
+            let after = store.access(uid.clone()).await.unwrap();
+            let before_vec = matrix(before);
+            let after_vec = matrix(&after);
+            assert!(
+                before_vec
+                    .iter()
+                    .zip(&after_vec)
+                    .all(|(before, after)| !*before || *after),
+                "{name} lost a capability"
+            );
+            let mut wanted = before_vec.clone();
+            match name.as_str() {
+                "guest" => {
+                    assert!(!before_vec[text_index] && !before_vec[attach_index]);
+                    wanted[text_index] = true;
+                }
+                "server_text_user" | "channel_text_user" => {
+                    assert!(before_vec[text_index] && !before_vec[attach_index]);
+                    wanted[attach_index] = true;
+                }
+                "no_text_user" => {
+                    assert!(!before_vec[text_index] && !before_vec[attach_index]);
+                }
+                "admin" => assert!(before_vec.iter().all(|value| *value)),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                after_vec, wanted,
+                "{name} effective capabilities changed unexpectedly"
+            );
+            let effective = after.permissions("lobby");
+            assert_eq!(effective.attach_files, after_vec[attach_index], "{name}");
+            assert_eq!(effective.text, after_vec[text_index], "{name}");
+            if name == "guest" {
+                assert!(effective.text && !effective.attach_files);
+            }
+            if name == "no_text_user" {
+                assert!(!effective.text && !effective.attach_files);
+            }
+            if matches!(name.as_str(), "server_text_user" | "channel_text_user") {
+                assert!(effective.text && effective.attach_files);
+            }
+            if name == "admin" {
+                assert!(after.admin);
+                assert!(ALL.iter().all(|cap| after.can(*cap, Some("lobby"))));
+            }
+        }
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            16
+        );
+        assert_eq!(raw_groups(&db), after_raw);
+        drop(db);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.call(|db| Ok(raw_groups(db))).await.unwrap(),
+            after_raw
+        );
+    }
+    #[tokio::test]
+    async fn v16_migration_preserves_attachment_ability_of_customized_server_guests() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v15-custom-guests.db");
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        let customized = "[\"view_channel\",\"subscribe\",\"join_voice\",\"read_messages\",\"list_files\",\"download\",\"text\"]";
+        db.execute(
+            "UPDATE permission_groups SET capabilities=?2 WHERE id=?1",
+            params![SERVER_GUEST, customized],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 15).unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        let expected = "[\"view_channel\",\"subscribe\",\"join_voice\",\"read_messages\",\"list_files\",\"download\",\"text\",\"attach_files\"]";
+        let caps: String = store
+            .call(|db| {
+                Ok(db.query_row(
+                    "SELECT capabilities FROM permission_groups WHERE id=?1",
+                    [SERVER_GUEST],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(caps, expected);
+        let newcomer = identity(&store).await;
+        let effective = store.access(newcomer).await.unwrap().permissions("lobby");
+        assert!(effective.text && effective.attach_files);
+    }
+    #[tokio::test]
+    async fn v16_migration_failure_rolls_back_all_permission_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v15-broken.db");
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        let old_guest = "[\"view_channel\",\"subscribe\",\"join_voice\",\"read_messages\",\"list_files\",\"download\"]";
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE permission_groups SET capabilities=?2 WHERE id=?1",
+            params![SERVER_GUEST, old_guest],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE permission_groups SET capabilities='not-json' WHERE id='server-members'",
+            [],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 15).unwrap();
+        drop(db);
+        // server-guests is ordered before the corrupt row and would have been
+        // updated; the whole v16 transaction must roll back.
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
             15
         );
+        let guest_caps: String = db
+            .query_row(
+                "SELECT capabilities FROM permission_groups WHERE id=?1",
+                [SERVER_GUEST],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(guest_caps, old_guest);
+        let broken: String = db
+            .query_row(
+                "SELECT capabilities FROM permission_groups WHERE id='server-members'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(broken, "not-json");
     }
     #[tokio::test]
     async fn channel_creator_scope_union_and_reused_names_do_not_create_an_owner_bypass() {

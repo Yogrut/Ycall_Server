@@ -31,6 +31,7 @@ async fn v6_migration_preserves_identity_and_existing_rights_without_granting_fi
     let rights = Permissions {
         speak: false,
         text: true,
+        attach_files: false,
         upload: true,
         download: true,
         delete_files: false,
@@ -207,7 +208,7 @@ async fn v3_channel_migration_keeps_identity_channels_and_file_index() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        15
+        16
     );
 }
 
@@ -371,6 +372,7 @@ async fn privilege_code_is_issued_once_consumed_atomically_and_survives_restart(
         Permissions {
             speak: true,
             text: true,
+            attach_files: true,
             upload: true,
             download: true,
             delete_files: true
@@ -621,7 +623,7 @@ async fn v10_dates_upgrade_preserves_files_and_leaves_unknown_dates_null() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        15
+        16
     );
 }
 
@@ -654,6 +656,7 @@ async fn v11_permission_migration_preserves_identifiers_grants_objects_and_admin
             Permissions {
                 speak: false,
                 text: true,
+                attach_files: false,
                 upload: false,
                 download: true,
                 delete_files: false,

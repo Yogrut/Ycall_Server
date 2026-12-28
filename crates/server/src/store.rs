@@ -151,7 +151,7 @@ impl Store {
             bail!("该数据库不属于 Ycall；旧账户/TS 数据库须原样保留，请使用单独路径");
         }
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 15 {
+        if version > 16 {
             bail!("Ycall 数据库版本较新，不能降级打开");
         }
         tx.execute_batch("PRAGMA application_id=1497579852; CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS identities(uid TEXT PRIMARY KEY,public_key TEXT NOT NULL,admin INTEGER NOT NULL DEFAULT 0,speak INTEGER NOT NULL DEFAULT 1,text INTEGER NOT NULL DEFAULT 0,banned INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT NOT NULL); PRAGMA user_version=2;")?;
@@ -227,7 +227,10 @@ impl Store {
         if version < 15 {
             tx.execute_batch("ALTER TABLE channels ADD COLUMN audio_bitrate INTEGER NOT NULL DEFAULT 48000 CHECK(audio_bitrate BETWEEN 12000 AND 128000);")?;
         }
-        tx.pragma_update(None, "user_version", 15)?;
+        if version < 16 {
+            crate::permissions::migrate_attachment_permission(&tx)?;
+        }
+        tx.pragma_update(None, "user_version", 16)?;
         tx.execute(
             "INSERT OR IGNORE INTO config VALUES('server_id',?1)",
             [uuid::Uuid::new_v4().to_string()],

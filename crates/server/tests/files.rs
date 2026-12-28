@@ -203,7 +203,14 @@ impl Fixture {
             "read_messages",
             "list_files",
         ];
-        for name in ["speak", "text", "upload", "download", "delete_files"] {
+        for name in [
+            "speak",
+            "text",
+            "attach_files",
+            "upload",
+            "download",
+            "delete_files",
+        ] {
             if rights[name] == true {
                 capabilities.push(name);
             }
@@ -299,9 +306,29 @@ async fn post_attachment(socket: &mut Socket, id: &str, request: &str) -> bool {
         }
     }
 }
+async fn attachment_request(socket: &mut Socket, id: &str, request: &str) -> (bool, bool) {
+    socket
+        .send(Message::Text(
+            json!({"type":"attachment","request":request,"file":id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let mut published = false;
+    loop {
+        match event(socket).await {
+            Event::Attachment { .. } => published = true,
+            Event::Result {
+                request: key, ok, ..
+            } if key == request => return (ok, published),
+            _ => {}
+        }
+    }
+}
 
 #[tokio::test]
-async fn guest_defaults_allow_download_and_voice_but_reject_upload_messages_and_management() {
+async fn guest_defaults_allow_text_download_and_voice_but_reject_uploads_and_management() {
     let f = Fixture::new().await;
     f.set_group_rights(&f.uid, true, true).await;
     let file = value(
@@ -325,6 +352,9 @@ async fn guest_defaults_allow_download_and_voice_but_reject_upload_messages_and_
     );
     assert!(access.sources.iter().any(|s| s.id == "server-guests"));
     assert!(!access.admin);
+    let effective = access.permissions("lobby");
+    assert!(effective.text && effective.speak && effective.download);
+    assert!(!effective.upload && !effective.attach_files && !effective.delete_files);
     let listed = f
         .request("GET", "/api/ycall/files/lobby", &token, Body::empty())
         .await;
@@ -348,6 +378,13 @@ async fn guest_defaults_allow_download_and_voice_but_reject_upload_messages_and_
         );
     }
     assert_eq!(
+        f.request("GET", "/api/ycall/attachments/lobby", &token, Body::empty())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "attachment upload limits require Text + AttachFiles"
+    );
+    assert_eq!(
         f.request(
             "DELETE",
             &format!("/api/ycall/files/lobby/{id}"),
@@ -364,7 +401,7 @@ async fn guest_defaults_allow_download_and_voice_but_reject_upload_messages_and_
             json!({"type":"controls","send":true,"receive":true}),
             true,
         ),
-        ("text", json!({"type":"text","text":"denied"}), false),
+        ("text", json!({"type":"text","text":"allowed"}), true),
         (
             "delete",
             json!({"type":"manage","command":{"type":"delete_group","id":"server-guests"}}),
@@ -422,7 +459,7 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     assert_eq!(
         f.group_rights(
             &f.uid,
-            json!({"speak":true,"text":true,"upload":true,"download":true,"delete_files":true})
+            json!({"speak":true,"text":true,"attach_files":true,"upload":true,"download":true,"delete_files":true})
         )
         .await
         .status(),
@@ -601,7 +638,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
         assert_eq!(
             f.group_rights(
                 uid,
-                json!({"speak":true,"text":true,"upload":true,"download":true})
+                json!({"speak":true,"text":true,"attach_files":true,"upload":true,"download":true})
             )
             .await
             .status(),
@@ -1531,7 +1568,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
         f.group_rights(
             &f.uid,
             json!({
-                "speak":true,"text":true,"upload":true,"download":true
+                "speak":true,"text":true,"attach_files":true,"upload":true,"download":true
             })
         )
         .await
@@ -1599,6 +1636,30 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
             _ => {}
         }
     }
+    // Repeating the publish command must not publish or broadcast the same attachment twice.
+    f.socket
+        .send(Message::Text(
+            json!({"type":"attachment","request":"duplicate","file":id,"text":"image caption"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        match event(&mut f.socket).await {
+            Event::Attachment { .. } => {
+                panic!("an already published attachment must not publish again")
+            }
+            Event::Result { request, ok, .. } if request == "duplicate" => {
+                assert!(
+                    !ok,
+                    "duplicate publish must fail instead of pretending success"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
     for (name, bytes) in [
         ("fake.png", b"<svg onload='alert(1)'/>".as_slice()),
         ("office.docx", b"PK-test-office-document".as_slice()),
@@ -1663,7 +1724,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
             f.group_rights(
                 uid,
                 json!({
-                    "speak":true,"text":true,"upload":true,"download":true
+                    "speak":true,"text":true,"attach_files":true,"upload":true,"download":true
                 })
             )
             .await
@@ -2203,12 +2264,55 @@ async fn folder_listing_keeps_pagination_and_search_inside_the_selected_director
 }
 
 #[tokio::test]
-async fn message_permission_and_limits_are_independent_of_channel_files() {
+async fn attachment_limits_and_channel_file_permissions_are_independent() {
     let mut f = Fixture::new().await;
     assert_eq!(
         f.group_rights(
             &f.uid,
-            json!({"speak":true,"text":true,"upload":false,"download":false})
+            json!({"speak":true,"text":true,"attach_files":false,"upload":false,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.request(
+            "GET",
+            "/api/ycall/attachments/lobby",
+            &f.token,
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+        "attachment upload limits require AttachFiles"
+    );
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/no-attach.txt",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/files/lobby/denied.txt",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":true,"upload":false,"download":false})
         )
         .await
         .status(),
@@ -2216,7 +2320,7 @@ async fn message_permission_and_limits_are_independent_of_channel_files() {
     );
     assert_eq!(
         f.admin(
-            json!({"type":"file_limits","limits":{"max_bytes":1,"upload_bps":1,"download_bps":1}})
+            json!({"type":"file_limits","limits":{"max_bytes":1,"upload_bps":4096,"download_bps":4096}})
         )
         .await
         .status(),
@@ -2233,7 +2337,8 @@ async fn message_permission_and_limits_are_independent_of_channel_files() {
     )
     .await;
     assert_eq!(limits["limits"]["max_bytes"], 8 * 1024 * 1024);
-    assert_eq!(limits["limits"]["upload_bps"], 0);
+    assert_eq!(limits["limits"]["upload_bps"], 4096);
+    assert_eq!(limits["limits"]["download_bps"], 4096);
     let response = f
         .request(
             "PUT",
@@ -2244,8 +2349,8 @@ async fn message_permission_and_limits_are_independent_of_channel_files() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let entry = value(response).await;
-    let id = entry["id"].as_str().unwrap();
-    assert!(post_attachment(&mut f.socket, id, "publish-text-only").await);
+    let id = entry["id"].as_str().unwrap().to_owned();
+    assert!(post_attachment(&mut f.socket, &id, "publish-with-attach").await);
     assert_eq!(
         f.request(
             "PUT",
@@ -2292,7 +2397,15 @@ async fn message_permission_and_limits_are_independent_of_channel_files() {
         .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    f.set_group_rights(&f.uid, true, true).await; // This revokes text while preserving channel upload.
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":false,"attach_files":true,"upload":true,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
     assert_eq!(
         f.request(
             "PUT",
@@ -2315,17 +2428,387 @@ async fn message_permission_and_limits_are_independent_of_channel_files() {
     )
     .await;
     assert!(file["created"].as_i64().unwrap() > 0);
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":false,"upload":true,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/no-attach-again.bin",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let file = value(
+        f.request(
+            "PUT",
+            "/api/ycall/files/lobby/allowed-again.txt",
+            &f.token,
+            Body::from("x"),
+        )
+        .await,
+    )
+    .await;
+    assert!(file["created"].as_i64().unwrap() > 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
+    let mut f = Fixture::new().await;
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":true,"upload":false,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let never = value(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/never.txt",
+            &f.token,
+            Body::from("ok"),
+        )
+        .await,
+    )
+    .await;
+    let never_id = never["id"].as_str().unwrap().to_owned();
+    let (ok, published) = attachment_request(&mut f.socket, &never_id, "publish-allowed").await;
+    assert!(ok && published);
+    let retry = value(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/retry.txt",
+            &f.token,
+            Body::from("retry"),
+        )
+        .await,
+    )
+    .await;
+    let retry_id = retry["id"].as_str().unwrap().to_owned();
+
+    // Text on, AttachFiles off: attachments denied; channel file Upload still works.
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":false,"upload":true,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/no-attach.bin",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (ok, published) = attachment_request(&mut f.socket, &retry_id, "publish-no-attach").await;
+    assert!(!ok && !published, "publishing needs AttachFiles");
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/files/lobby/upload-only.txt",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // AttachFiles on, Text off: both attachment upload and publish need Text.
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":false,"attach_files":true,"upload":true,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.request(
+            "GET",
+            "/api/ycall/attachments/lobby",
+            &f.token,
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/no-text.bin",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (ok, published) = attachment_request(&mut f.socket, &retry_id, "publish-no-text").await;
+    assert!(!ok && !published, "publishing needs Text");
+    f.socket
+        .send(Message::Text(
+            json!({"type":"text","request":"text-no-text","text":"denied"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        match event(&mut f.socket).await {
+            Event::Text { .. } => panic!("text must not broadcast without Text"),
+            Event::Result { request, ok, .. } if request == "text-no-text" => {
+                assert!(!ok);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/files/lobby/upload-with-text-off.txt",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Restore both: the previously denied attachment can now be published once.
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":true,"upload":false,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let (ok, published) = attachment_request(&mut f.socket, &retry_id, "publish-retry").await;
+    assert!(ok && published);
+    assert_eq!(
+        f.request(
+            "PUT",
+            "/api/ycall/files/lobby/denied-again.txt",
+            &f.token,
+            Body::from("x")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn attachments_share_file_upload_and_download_bandwidth() {
+    let mut f = Fixture::new().await;
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":true,"upload":true,"download":true})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.admin(
+            json!({"type":"file_limits","limits":{"max_bytes":65536,"upload_bps":65536,"download_bps":65536}})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let channel_bytes = vec![b'c'; 32 * 1024];
+    let attachment_bytes = vec![b'a'; 32 * 1024];
+    let upload_start = std::time::Instant::now();
+    let (channel, attachment) = tokio::join!(
+        f.request(
+            "PUT",
+            "/api/ycall/files/lobby/shared.bin",
+            &f.token,
+            Body::from(channel_bytes.clone())
+        ),
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/shared.bin",
+            &f.token,
+            Body::from(attachment_bytes.clone())
+        )
+    );
+    assert_eq!(channel.status(), StatusCode::OK);
+    assert_eq!(attachment.status(), StatusCode::OK);
+    assert!(
+        upload_start.elapsed() >= Duration::from_millis(500),
+        "attachment uploads must share the channel-file upload limiter"
+    );
+    let channel_entry = value(channel).await;
+    let attachment_entry = value(attachment).await;
+    let channel_id = channel_entry["id"].as_str().unwrap().to_owned();
+    let attachment_id = attachment_entry["id"].as_str().unwrap().to_owned();
+    assert!(post_attachment(&mut f.socket, &attachment_id, "publish-bandwidth").await);
+    let channel_link = f.ticket(&f.token, &channel_id).await;
+    let attachment_link = value(
+        f.request(
+            "POST",
+            &format!("/api/ycall/attachments/lobby/{attachment_id}/ticket"),
+            &f.token,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let download_start = std::time::Instant::now();
+    let (channel_body, attachment_body) = tokio::join!(
+        async {
+            f.request("GET", &channel_link, "", Body::empty())
+                .await
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+        },
+        async {
+            f.request("GET", &attachment_link, "", Body::empty())
+                .await
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+        }
+    );
+    assert!(
+        download_start.elapsed() >= Duration::from_millis(500),
+        "attachment downloads must share the channel-file download limiter"
+    );
+    assert_eq!(channel_body.as_ref(), channel_bytes.as_slice());
+    assert_eq!(attachment_body.as_ref(), attachment_bytes.as_slice());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn attachment_publish_shares_the_text_message_rate_limit() {
+    let mut f = Fixture::new().await;
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({"speak":true,"text":true,"attach_files":true,"upload":false,"download":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let entry = value(
+        f.request(
+            "PUT",
+            "/api/ycall/attachments/lobby/limited-publish.txt",
+            &f.token,
+            Body::from("x"),
+        )
+        .await,
+    )
+    .await;
+    let id = entry["id"].as_str().unwrap().to_owned();
+    for index in 0..5 {
+        let request = format!("burst-{index}");
+        f.socket
+            .send(Message::Text(
+                json!({"type":"text","request":request,"text":format!("message {index}")})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let Event::Result {
+                request: key,
+                ok,
+                message,
+            } = event(&mut f.socket).await
+            {
+                if key == request {
+                    assert!(ok, "{message}");
+                    break;
+                }
+            }
+        }
+    }
+    f.socket
+        .send(Message::Text(
+            json!({"type":"attachment","request":"limited-publish","file":id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        match event(&mut f.socket).await {
+            Event::Attachment { .. } => panic!("rate-limited attachment was published"),
+            Event::Result {
+                request,
+                ok,
+                message,
+            } if request == "limited-publish" => {
+                assert!(!ok);
+                assert!(message.contains("发送过于频繁"), "{message}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let db = rusqlite::Connection::open(&f.app.config.database).unwrap();
+    let published: bool = db
+        .query_row(
+            "SELECT published=1 FROM attachments WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !published,
+        "rate-limited publish must not mark the attachment"
+    );
     f.close().await;
 }
 
 #[tokio::test]
 async fn upload_and_message_revocations_cancel_only_their_own_streams() {
     let f = Fixture::new().await;
-    for revoke_text in [false, true] {
+    for revoke in ["upload", "text", "attach_files"] {
         assert_eq!(
             f.group_rights(
                 &f.uid,
-                json!({"speak":true,"text":true,"upload":true,"download":false})
+                json!({"speak":true,"text":true,"attach_files":true,"upload":true,"download":false})
             )
             .await
             .status(),
@@ -2336,17 +2819,14 @@ async fn upload_and_message_revocations_cancel_only_their_own_streams() {
             futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) });
         let service = router(f.app.clone());
         let token = f.token.clone();
-        let name = if revoke_text {
-            "revoke-message.bin"
-        } else {
-            "revoke-file.bin"
-        };
+        let name = format!("revoke-{revoke}.bin");
+        let upload_name = name.clone();
         let request = tokio::spawn(async move {
             service
                 .oneshot(
                     Request::builder()
                         .method("PUT")
-                        .uri(format!("/api/ycall/attachments/lobby/{name}"))
+                        .uri(format!("/api/ycall/attachments/lobby/{upload_name}"))
                         .header("authorization", format!("Bearer {token}"))
                         .header("origin", "http://localhost:5173")
                         .body(Body::from_stream(stream))
@@ -2364,7 +2844,7 @@ async fn upload_and_message_revocations_cancel_only_their_own_streams() {
                 if db
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM attachments WHERE name=?1)",
-                        [name],
+                        [name.as_str()],
                         |r| r.get::<_, bool>(0),
                     )
                     .unwrap()
@@ -2376,36 +2856,41 @@ async fn upload_and_message_revocations_cancel_only_their_own_streams() {
         })
         .await
         .unwrap();
-        assert_eq!(
-            f.group_rights(
-                &f.uid,
-                json!({"speak":true,"text":!revoke_text,"upload":false,"download":false})
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
+        let grant = match revoke {
+            "upload" => {
+                json!({"speak":true,"text":true,"attach_files":true,"upload":false,"download":false})
+            }
+            "text" => {
+                json!({"speak":true,"text":false,"attach_files":true,"upload":false,"download":false})
+            }
+            "attach_files" => {
+                json!({"speak":true,"text":true,"attach_files":false,"upload":false,"download":false})
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(f.group_rights(&f.uid, grant).await.status(), StatusCode::OK);
         drop(tx);
         let response = tokio::time::timeout(Duration::from_secs(3), request)
             .await
             .unwrap()
             .unwrap();
+        let expected_ok = revoke == "upload";
         assert_eq!(
             response.status(),
-            if revoke_text {
-                StatusCode::FORBIDDEN
-            } else {
+            if expected_ok {
                 StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
             }
         );
         let present: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM attachments WHERE name=?1 AND ready=1)",
-                [name],
+                [name.as_str()],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(present, !revoke_text);
+        assert_eq!(present, expected_ok);
     }
     f.close().await;
 }

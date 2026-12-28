@@ -36,6 +36,7 @@ impl TestPermissions for Store {
         for (cap, enabled) in [
             (Speak, p.speak),
             (Text, p.text),
+            (AttachFiles, p.attach_files),
             (Upload, p.upload),
             (Download, p.download),
             (DeleteFiles, p.delete_files),

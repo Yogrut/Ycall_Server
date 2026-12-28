@@ -49,11 +49,53 @@ fn direct_grant_and_supplementary_group_fields_are_not_protocol_operations() {
 #[tokio::test]
 async fn group_assignment_and_revocation_push_live_access_without_reconnecting() {
     use ycall_server::{
-        permissions::{Capability, GroupInput, GroupKind},
+        permissions::{Capability, GroupDefaults, GroupInput, GroupKind},
         protocol::ManagementCommand,
     };
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(&temp.path().join("assign-live.sqlite3")).unwrap();
+    // This regression isolates explicit group assignments. server-guests now
+    // carries default Text, so give the test its own ViewChannel baseline that
+    // intentionally has no Text and make it the default server group.
+    store
+        .save_group(
+            AdminActor::Local,
+            GroupInput {
+                id: None,
+                kind: GroupKind::Server,
+                name: "live baseline".into(),
+                capabilities: vec![
+                    Capability::ViewChannel,
+                    Capability::Subscribe,
+                    Capability::JoinVoice,
+                    Capability::ReadMessages,
+                    Capability::ListFiles,
+                ],
+                assignable: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let baseline = store
+        .permission_config(AdminActor::Local)
+        .await
+        .unwrap()
+        .groups
+        .into_iter()
+        .find(|g| g.kind == GroupKind::Server && g.name == "live baseline")
+        .unwrap()
+        .id;
+    store
+        .save_group_defaults(
+            AdminActor::Local,
+            GroupDefaults {
+                server: baseline.clone(),
+                channel: "channel-members".into(),
+                creator: "channel-creators".into(),
+            },
+        )
+        .await
+        .unwrap();
     let (owner_key, owner_public) = key();
     store.init_admin(owner_public.clone()).await.unwrap();
     let (member_key, member_public) = key();
@@ -113,7 +155,7 @@ async fn group_assignment_and_revocation_push_live_access_without_reconnecting()
                     group: enabled.then(|| id.clone()),
                 }
             } else {
-                let mut groups = vec!["server-guests".into()];
+                let mut groups = vec![baseline.clone()];
                 if enabled {
                     groups.push(id.clone());
                 }
@@ -168,6 +210,86 @@ async fn group_assignment_and_revocation_push_live_access_without_reconnecting()
     assert!(!store.access(uid).await.unwrap().admin);
     let _ = owner.close(None).await;
     let _ = member.close(None).await;
+    app.drain().await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn message_rate_limit_is_per_uid_shared_across_scopes_and_keeps_connections() {
+    use ycall_server::protocol::TextScope;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("message-rate.sqlite3")).unwrap();
+    let (admin_key, admin_public) = key();
+    store.init_admin(admin_public.clone()).await.unwrap();
+    let (app, url, task) = start(store.clone()).await;
+    let (mut admin, welcome) = login(&url, &admin_key, &admin_public, "").await;
+    assert!(matches!(welcome, Event::Welcome { .. }));
+    for index in 0..5 {
+        let (ok, message) = command(
+            &mut admin,
+            Command::Text {
+                scope: TextScope::Channel,
+                request: format!("burst-{index}"),
+                text: format!("message {index}"),
+            },
+        )
+        .await;
+        assert!(ok, "{message}");
+    }
+    admin
+        .send(Message::Text(
+            serde_json::to_string(&Command::Text {
+                scope: TextScope::Server,
+                request: "limited".into(),
+                text: "too fast".into(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        match event(&mut admin).await {
+            Event::ServerText { text, .. } | Event::Text { text, .. } if text == "too fast" => {
+                panic!("rate-limited message was broadcast")
+            }
+            Event::Result {
+                request,
+                ok,
+                message,
+            } if request == "limited" => {
+                assert!(!ok);
+                assert!(message.contains("发送过于频繁"), "{message}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        command(
+            &mut admin,
+            Command::Ping {
+                request: "still-online".into()
+            }
+        )
+        .await
+        .0
+    );
+    let (member_key, member_public) = key();
+    let (mut member, welcome) = login(&url, &member_key, &member_public, "").await;
+    assert!(matches!(welcome, Event::Welcome { .. }));
+    let (ok, message) = command(
+        &mut member,
+        Command::Text {
+            scope: TextScope::Channel,
+            request: "separate".into(),
+            text: "other uid".into(),
+        },
+    )
+    .await;
+    assert!(ok, "{message}");
+    admin.close(None).await.unwrap();
+    member.close(None).await.unwrap();
     app.drain().await.unwrap();
     task.await.unwrap();
 }
@@ -1120,6 +1242,7 @@ impl Admin {
         for (cap, on) in [
             (Speak, p.speak),
             (Text, p.text),
+            (AttachFiles, p.attach_files),
             (Upload, p.upload),
             (Download, p.download),
             (DeleteFiles, p.delete_files),
@@ -1195,6 +1318,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
             .unwrap()
             .permissions("lobby"),
         Permissions {
+            text: true,
             download: true,
             ..Permissions::default()
         }
@@ -1214,6 +1338,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
             .find(|m| m["uid"] == uid)
             .unwrap()["permissions"],
         json!(Permissions {
+            text: true,
             download: true,
             ..Permissions::default()
         })
@@ -1222,7 +1347,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
         !command(
             &mut member,
             Command::Text {
-                scope: ycall_server::protocol::TextScope::Channel,
+                scope: ycall_server::protocol::TextScope::Server,
                 request: "still-denied".into(),
                 text: "denied".into()
             }
@@ -1395,7 +1520,7 @@ async fn signed_administrators_control_live_clients_and_members_cannot_forge_aut
         !command(
             &mut member,
             Command::Text {
-                scope: ycall_server::protocol::TextScope::Channel,
+                scope: ycall_server::protocol::TextScope::Server,
                 request: "denied".into(),
                 text: "denied".into()
             }
@@ -1794,6 +1919,7 @@ async fn identities_admission_permissions_and_channels_survive_restart_without_l
             .unwrap()
             .permissions("lobby"),
         Permissions {
+            text: true,
             download: true,
             ..Permissions::default()
         }
@@ -2087,7 +2213,7 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
 }
 
 #[tokio::test]
@@ -2884,6 +3010,7 @@ async fn server_settings_are_authorized_atomic_persistent_and_independent_of_pan
         Permissions {
             speak: false,
             text: false,
+            attach_files: false,
             upload: false,
             download: false,
             delete_files: false
@@ -4046,6 +4173,7 @@ async fn groups_scope_live_revocation_and_protected_admin_survive_hostile_comman
             Permissions {
                 speak: false,
                 text: false,
+                attach_files: false,
                 upload: false,
                 download: false,
                 delete_files: false,

@@ -122,6 +122,68 @@ struct PendingCommand {
     command: Command,
     voice_cancel: CancellationToken,
 }
+const MESSAGE_BURST: f64 = 5.0;
+const MESSAGE_REFILL_PER_SECOND: f64 = 2.0;
+const MESSAGE_BUCKET_IDLE: Duration = Duration::from_secs(60);
+const MESSAGE_BUCKETS_MAX: usize = 1024;
+const MESSAGE_RATE_REJECTED: &str = "发送过于频繁，请稍后再试";
+/// Per-UID token bucket shared by channel text, server broadcast and attachment
+/// publishing. It is an in-memory safety limit, not a persistent quota.
+struct MessageBucket {
+    tokens: f64,
+    last: Instant,
+}
+impl MessageBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: MESSAGE_BURST,
+            last: now,
+        }
+    }
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last);
+        self.tokens =
+            (self.tokens + elapsed.as_secs_f64() * MESSAGE_REFILL_PER_SECOND).min(MESSAGE_BURST);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+#[cfg(test)]
+mod message_bucket_tests {
+    use super::{MessageBucket, MESSAGE_BURST};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn token_bucket_allows_burst_then_refills_two_per_second() {
+        assert_eq!(MESSAGE_BURST, 5.0);
+        let start = Instant::now();
+        let mut bucket = MessageBucket::new(start);
+        for _ in 0..5 {
+            assert!(bucket.take(start));
+        }
+        assert!(!bucket.take(start));
+        assert!(bucket.take(start + Duration::from_millis(500)));
+        assert!(!bucket.take(start + Duration::from_millis(500)));
+        assert!(bucket.take(start + Duration::from_millis(1000)));
+        assert!(!bucket.take(start + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn token_bucket_caps_refill_at_the_burst_size() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(60);
+        let mut bucket = MessageBucket::new(start);
+        for _ in 0..5 {
+            assert!(bucket.take(later));
+        }
+        assert!(!bucket.take(later));
+    }
+}
 pub struct App {
     pub config: Config,
     pub store: Store,
@@ -132,6 +194,7 @@ pub struct App {
     pub(crate) auth: Arc<Semaphore>,
     pub(crate) management: crate::management::Operations,
     attempts: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    message_buckets: std::sync::Mutex<HashMap<String, MessageBucket>>,
     media: native::NativeUdp,
     pub shutdown: CancellationToken,
     pub dropped_media: AtomicU64,
@@ -226,6 +289,7 @@ impl App {
             auth: Arc::new(Semaphore::new(2)),
             management: crate::management::Operations::default(),
             attempts: std::sync::Mutex::new(HashMap::new()),
+            message_buckets: std::sync::Mutex::new(HashMap::new()),
             media,
             shutdown: CancellationToken::new(),
             dropped_media: AtomicU64::new(0),
@@ -261,6 +325,25 @@ impl App {
         }
         q.push_back(now);
         true
+    }
+    fn allow_message(&self, uid: &str) -> bool {
+        let now = Instant::now();
+        let mut buckets = self.message_buckets.lock().unwrap();
+        buckets
+            .retain(|_, bucket| now.saturating_duration_since(bucket.last) < MESSAGE_BUCKET_IDLE);
+        if !buckets.contains_key(uid) && buckets.len() >= MESSAGE_BUCKETS_MAX {
+            if let Some(oldest) = buckets
+                .iter()
+                .min_by_key(|(_, bucket)| bucket.last)
+                .map(|(uid, _)| uid.clone())
+            {
+                buckets.remove(&oldest);
+            }
+        }
+        buckets
+            .entry(uid.to_owned())
+            .or_insert_with(|| MessageBucket::new(now))
+            .take(now)
     }
     pub async fn drain(&self) -> Result<()> {
         self.shutdown.cancel();
@@ -298,7 +381,7 @@ impl App {
         let scope = session.files.read().unwrap();
         let cancel = match direction {
             Some(Direction::Upload) => &scope.upload,
-            Some(Direction::Message) => &scope.message,
+            Some(Direction::Attach) => &scope.message,
             Some(Direction::MessageRead) => &scope.message_read,
             Some(Direction::Rename) => &scope.channel,
             Some(Direction::Download) => &scope.download,
@@ -482,7 +565,9 @@ fn checked_file_session<'a>(
     let own = session.member.read().unwrap();
     let allowed = match direction {
         Some(Direction::Upload) => session.can(Upload, &own.channel),
-        Some(Direction::Message) => session.can(Text, &own.channel),
+        Some(Direction::Attach) => {
+            session.can(Text, &own.channel) && session.can(AttachFiles, &own.channel)
+        }
         Some(Direction::MessageRead) => session.can(ReadMessages, &own.channel),
         Some(Direction::Download) => session.can(Download, &own.channel),
         Some(Direction::Delete) => session.can(DeleteFiles, &own.channel),
@@ -618,7 +703,9 @@ async fn refresh_access(app: &App, hub: &Hub) -> Result<()> {
         {
             let old = target.access.read().unwrap();
             let mut scope = target.files.write().unwrap();
-            if own.permissions.text && !p.text {
+            if (own.permissions.text && !p.text)
+                || (own.permissions.attach_files && !p.attach_files)
+            {
                 scope.message.cancel();
                 scope.message = scope.channel.child_token();
             }
@@ -1521,6 +1608,9 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                     if !session.access.read().unwrap().can(ServerText, None) {
                         bail!("没有发送服务器消息的权限");
                     }
+                    if !app.allow_message(&own.uid) {
+                        bail!("{MESSAGE_RATE_REJECTED}");
+                    }
                     for target in hub.sessions.values().filter(|s| !s.cancel.is_cancelled()) {
                         target.emit(Event::ServerText {
                             uid: own.uid.clone(),
@@ -1532,6 +1622,9 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                 crate::protocol::TextScope::Channel => {
                     if !own.permissions.text {
                         bail!("没有发送频道消息的权限");
+                    }
+                    if !app.allow_message(&own.uid) {
+                        bail!("{MESSAGE_RATE_REJECTED}");
                     }
                     for target in hub.sessions.values().filter(|s| {
                         !s.cancel.is_cancelled()
@@ -1561,11 +1654,17 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             if !own.permissions.text {
                 bail!("没有发送消息的权限，请管理员授权");
             }
+            if !own.permissions.attach_files {
+                bail!("没有发送附件的权限，请管理员授权");
+            }
+            if !app.allow_message(&own.uid) {
+                bail!("{MESSAGE_RATE_REJECTED}");
+            }
             let file = app
                 .store
                 .publish_attachment(own.channel.clone(), own.uid.clone(), file)
                 .await?
-                .context("附件不存在、尚未上传完成或不属于你")?;
+                .context("附件不存在、尚未上传完成、不属于你或已发布")?;
             let event = Event::Attachment {
                 uid: own.uid,
                 nickname: own.nickname,

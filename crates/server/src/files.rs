@@ -43,7 +43,7 @@ impl FileKind {
     pub(crate) fn upload_direction(self) -> Direction {
         match self {
             Self::Channel => Direction::Upload,
-            Self::Attachment => Direction::Message,
+            Self::Attachment => Direction::Attach,
         }
     }
     fn read_direction(self) -> Option<Direction> {
@@ -62,7 +62,7 @@ impl FileKind {
 #[derive(Clone, Copy)]
 pub(crate) enum Direction {
     Upload,
-    Message,
+    Attach,
     MessageRead,
     Rename,
     Download,
@@ -527,7 +527,7 @@ impl Store {
     ) -> Result<Option<FileEntry>> {
         self.call(move |db| {
             let tx = db.transaction()?;
-            if tx.execute("UPDATE attachments SET published=1 WHERE id=?1 AND channel=?2 AND owner=?3 AND ready=1",params![id,channel,owner])? != 1 { return Ok(None); }
+            if tx.execute("UPDATE attachments SET published=1 WHERE id=?1 AND channel=?2 AND owner=?3 AND ready=1 AND published=0",params![id,channel,owner])? != 1 { return Ok(None); }
             let entry=tx.query_row("SELECT id,name,size,created FROM attachments WHERE id=?1",[id],row)?;
             tx.commit()?; Ok(Some(entry))
         }).await
@@ -764,10 +764,13 @@ async fn attachment_limits(
     Path(channel): Path<String>,
     headers: HeaderMap,
 ) -> Api<Json<serde_json::Value>> {
-    access(&app, &headers, &channel, Some(Direction::Message)).await?;
-    Ok(Json(
-        json!({"limits": FileLimits { max_bytes: MESSAGE_BYTES, upload_bps: 0, download_bps: 0 }}),
-    ))
+    access(&app, &headers, &channel, Some(Direction::Attach)).await?;
+    let limits = app.files.limits();
+    Ok(Json(json!({"limits": FileLimits {
+        max_bytes: MESSAGE_BYTES,
+        upload_bps: limits.upload_bps,
+        download_bps: limits.download_bps,
+    }})))
 }
 async fn upload_with(
     app: Arc<App>,
@@ -861,7 +864,7 @@ async fn upload_owned(
                 let n = tokio::select! {
                     biased;
                     _ = access.cancel.cancelled() => return Err(denied()),
-                    n = async { if kind == FileKind::Attachment { chunk.len().min(CHUNK) } else { app.files.upload.chunk(chunk.len()).await } } => n,
+                    n = app.files.upload.chunk(chunk.len()) => n,
                 };
                 let data = chunk.split_to(n);
                 tokio::select! {
@@ -973,7 +976,7 @@ async fn download(
             ticket.kind.read_direction(),
         )
         .await?;
-    file_response(app, access, ticket.entry, false, ticket.kind).await
+    file_response(app, access, ticket.entry, false).await
 }
 
 async fn preview(
@@ -1003,7 +1006,7 @@ async fn preview_with(
         .download_file(channel, id, kind)
         .await?
         .ok_or(Error(StatusCode::NOT_FOUND, "文件不存在"))?;
-    file_response(app, access, entry, true, kind).await
+    file_response(app, access, entry, true).await
 }
 
 async fn file_response(
@@ -1011,7 +1014,6 @@ async fn file_response(
     access: Access,
     entry: FileEntry,
     preview: bool,
-    kind: FileKind,
 ) -> Api<Response> {
     let object = app.files.object(&entry.id);
     if object.is_cancelled() {
@@ -1052,11 +1054,7 @@ async fn file_response(
             let mut remaining = size;
             while remaining > 0 {
                 let available = remaining.min(CHUNK as u64) as usize;
-                let n = if kind == FileKind::Attachment {
-                    available
-                } else {
-                    app.files.download.chunk(available).await
-                };
+                let n = app.files.download.chunk(available).await;
                 let mut data = vec![0; n];
                 file.read_exact(&mut data).await?;
                 if tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(Bytes::from(data))))
