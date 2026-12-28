@@ -1735,7 +1735,7 @@ async fn start_with(
         plaintext_bind: None,
         health_bind: None,
         database: "unused".into(),
-        origins: vec!["http://localhost:3040".into()],
+        origins: vec![format!("http://{}", listener.local_addr().unwrap())],
         server_origins: vec![format!("http://{}", listener.local_addr().unwrap())],
         media_bind: "127.0.0.1".parse().unwrap(),
         media_public: None,

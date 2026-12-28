@@ -20,8 +20,8 @@ WORKDIR /app
 FROM runtime-base AS server
 COPY --from=server-build /src/target/release/ycall-server /usr/local/bin/ycall-server
 USER 10001:10001
-ENV YCALL_BIND=0.0.0.0:3040 YCALL_DATABASE=/app/data/ycall.sqlite3 YCALL_HEALTH_BIND=127.0.0.1:3041
-EXPOSE 3040/tcp 30500/udp
+ENV YCALL_BIND=0.0.0.0:21847 YCALL_DATABASE=/app/data/ycall.sqlite3 YCALL_HEALTH_BIND=127.0.0.1:29158
+EXPOSE 21847/tcp 27613/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD-SHELL curl --fail --silent --max-time 3 "http://${YCALL_HEALTH_BIND}/api/ycall/health" > /dev/null || exit 1
 STOPSIGNAL SIGTERM

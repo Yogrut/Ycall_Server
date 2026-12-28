@@ -2052,8 +2052,8 @@ mod tests {
             health_bind: None,
             database: path,
 
-            origins: vec!["http://localhost:3040".into()],
-            server_origins: vec!["http://localhost:3040".into()],
+            origins: vec!["http://localhost".into()],
+            server_origins: vec!["http://localhost".into()],
             media_bind: "127.0.0.1".parse().unwrap(),
             media_public: None,
             media_port: 0,
@@ -2491,8 +2491,8 @@ mod tests {
             panic!("challenge")
         };
         let signature: Signature = private
-            .sign(crate::identity::challenge(&server, &nonce, "http://localhost:3040").as_bytes());
-        socket.send(Wire::Text(serde_json::json!({"type":"auth","version":1,"audience":"http://localhost:3040","public_key":admin_public,"signature":STANDARD.encode(signature.to_bytes()),"nickname":"operator","password":""}).to_string().into())).await.unwrap();
+            .sign(crate::identity::challenge(&server, &nonce, "http://localhost").as_bytes());
+        socket.send(Wire::Text(serde_json::json!({"type":"auth","version":1,"audience":"http://localhost","public_key":admin_public,"signature":STANDARD.encode(signature.to_bytes()),"nickname":"operator","password":""}).to_string().into())).await.unwrap();
         let Wire::Text(welcome) = socket.next().await.unwrap().unwrap() else {
             panic!("welcome")
         };

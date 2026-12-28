@@ -1,5 +1,7 @@
 # Ycall Server
 
+2026-12-28 默认端口调整：仓库公开默认改为控制与文件 TCP **21847**、语音 UDP **27613**、仅本机回环的健康检查 TCP **29158**（health 默认仍不监听；Dockerfile/Compose 示例只启用容器内回环）。**默认端口是公开值，部署时必须换成自己选择的非常用端口**，并同步配置来源、Compose 映射与防火墙；客户端不写端口时按 21847 连接。详见下方“TLS 服务端”“分别构建与运行”“Compose”。
+
 2026-12-27 服务端 TLS：`YCALL_BIND` 改为 TLS 1.3 监听（控制 WS 与文件 HTTP 共用）；自签 ECDSA P-256 身份存 `<db>.tls/`，启动只打印 TLS 已启用与 SPKI SHA-256 指纹；新增 `show-tls-fingerprint`、`renew-tls-cert`、回环可选 `YCALL_PLAINTEXT_BIND` 与回环最小 `YCALL_HEALTH_BIND`；公网不再提供 health；备份包含 `.tls`。只做服务端，**客户端 SPKI 校验/旧客户端与 Web 适配、双 pin 轮换等尚未实施**；旧客户端/旧反代暂时不能直接连新 TLS 入口，详见下方“TLS 服务端（2026-12-27）”。`server_id`、`server-pins.json` 语义、语音 UDP/Noise 与端口不变。
 
 2026-10-30 媒体协议切换：Server 仅保留 Ycall 自有 UDP 语音，默认 UDP 30500；移除 WebRTC、SDP、ICE、RTP 音轨适配及其依赖。现有 WebSocket 仍承担 UID 认证、频道、权限和管理控制，不承载语音。Voice 请求返回 VoiceEndpoint，客户端完成 Noise NK 与 P-256 身份绑定后收发 Opus。保留当前数据，无本次数据库迁移。
@@ -50,7 +52,9 @@
 
 SPKI SHA-256 指纹为证书公钥 DER 的 SHA-256（base64url 无补零，43 字符）。启动日志只打印 `TLS 已启用；SPKI SHA-256 指纹：<指纹>`；`ycall-server show-tls-fingerprint` 输出同一行且不生成/不监听；`ycall-server renew-tls-cert` 仅在现有 key/cert 对通过校验后用现有私钥重签 10 年证书，**SPKI/指纹不变**（不是换 key；换 key 的双 pin 流程未在本步实施；损坏/失配/缺失同样拒绝，不自动修复）。`YCALL_PLAINTEXT_BIND` 为默认关闭的回环-only 明文 legacy 监听（控制 WS + 文件，无 health，非回环启动失败）；`YCALL_HEALTH_BIND` 为默认关闭的回环-only 明文 health 监听，只返回 `{"status":"ok"}`（媒体不健康为 503 `{"status":"media-unavailable"}`）；公网 TLS 端口不再提供 `/api/ycall/health`（404）或其他返回服务名的无鉴权接口。Dockerfile 示例设置回环 health 并由 HEALTHCHECK 读取 `${YCALL_HEALTH_BIND}`；Compose 不发布该端口。
 
-`YCALL_ALLOWED_ORIGINS` / `YCALL_SERVER_ORIGINS` 现在接受 `http|https|ws|wss`，其中 `ws/wss` 规范化为等价的 `http/https`（默认值已改为 `https://localhost:3040,https://127.0.0.1:3040` 等示例）。TLS 客户端必须发送/配置精确 `https://host:port`；旧明文路径须显式配置 `http` 并使用 `YCALL_PLAINTEXT_BIND`。`ycall-server backup <新文件>` 同时备份数据库、`.files` 与 `.tls`；恢复必须三件套配套。**范围仅服务端**：客户端 SPKI pin 验证、旧客户端/Web 适配、独立文件端口/Welcome.file、屏幕共享、Challenge 签名与双 pin 轮换均未做；旧客户端/旧反代在本步后不能直接连接新 TLS 入口。
+`YCALL_ALLOWED_ORIGINS` / `YCALL_SERVER_ORIGINS` 现在接受 `http|https|ws|wss`，其中 `ws/wss` 规范化为等价的 `http/https`（默认值使用控制端口 `https://localhost:21847,https://127.0.0.1:21847` 等示例，并保留本地开发来源 `5173`）。TLS 客户端必须发送/配置精确 `https://host:port`；旧明文路径须显式配置 `http` 并使用 `YCALL_PLAINTEXT_BIND`。`ycall-server backup <新文件>` 同时备份数据库、`.files` 与 `.tls`；恢复必须三件套配套。**范围仅服务端**：客户端 SPKI pin 验证、旧客户端/Web 适配、独立文件端口/Welcome.file、屏幕共享、Challenge 签名与双 pin 轮换均未做；旧客户端/旧反代在本步后不能直接连接新 TLS 入口。
+
+**默认端口公开，不是安全边界。** 本仓库公开默认：控制与文件 TCP `21847`、语音 UDP `27613`、仅回环健康检查 TCP `29158`（原生进程默认不启用 health）。这些值只用于本机运行、测试与示例；真实部署必须在 `YCALL_BIND`、`YCALL_SERVER_ORIGINS`、`YCALL_ALLOWED_ORIGINS`、`YCALL_MEDIA_PORT`、Compose 映射和防火墙中一并改成自己选择的非常用端口。
 
 2026-10-19 按最新架构基线核查：保留现有实现，不自研密码、可靠 UDP 或额外业务重试。
 
@@ -71,11 +75,11 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 
 ## 分别构建与运行
 
-当前命令、原数据路径、账号命令迁移及代理分流见 独立阶段指南。通信 TLS TCP 入口（示例 3040）只提供控制/文件接口；公网不再提供 health（回环 `YCALL_HEALTH_BIND` 单独提供最小响应）；独立 ID 默认 TCP 3042 提供账号 API。Web 必须登录仍由客户端与 ID 校验，原生签名身份不依赖 ID 在线。
+当前命令、原数据路径、账号命令迁移及代理分流见 独立阶段指南。通信 TLS TCP 入口（仓库公开默认 21847）只提供控制/文件接口；公网不再提供 health（回环 `YCALL_HEALTH_BIND` 单独提供最小响应）；独立 ID 默认 TCP 3042 提供账号 API。Web 必须登录仍由客户端与 ID 校验，原生签名身份不依赖 ID 在线。
 
 通信目录可独立构建 `cargo build --release --locked -p ycall-server`，不再生产链接账号 crate。运行时显式指定原 YCALL_DATABASE 绝对路径，默认相对运行目录；旧 YCALL_WEB_ENABLED 会提示移除并被忽略，账号恢复 CLI 明确提示运行 ycall-web，不打开任何数据。只有 ID 使用原账号库与主密钥；不存在进程配对协议。
 
-保留原 UDP 30500、媒体 IP/ICE、通信来源与准入密码配置。旧通信管理监听已移除，YCALL_ADMIN_* 残留值告警并忽略，不能重新启用 3041。TLS 默认示例控制端口仍为 3040、health 示例回环 3041；实际部署须改用非常用端口。不要因更换运行目录、默认端口或账号进程就创建新数据库或密钥。
+保留媒体 IP/ICE、通信来源与准入密码配置；媒体 UDP 仓库公开默认为 27613。旧通信管理监听已移除，`YCALL_ADMIN_*` 残留值告警并忽略。TLS 仓库公开默认控制端口为 21847、health 示例回环为 29158（默认不监听）；实际部署必须改用自己选择的非常用端口。不要因更换运行目录、默认端口或账号进程就创建新数据库或密钥。
 
 ## 通信管理员与一次性领取码
 
@@ -83,7 +87,7 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 
 服务器菜单的“编辑服务器”进入设置页，提供常规、传输、防洪、新身份默认权限及封禁身份列表。右键频道管理频道/密码；右键普通在线成员可设置发言、消息、上传、下载、删除频道文件权限，或断开、封禁；服务器设置中按 UID 解封。服务器逐条验证签名连接所属 UID，并在存储事务中复核管理权限。不能通过昵称、网站角色或自报 actor 授权，管理员身份保持受保护。
 
-旧网页后台、后台 Cookie、后台密码登录和 3041 监听已删除；旧数据库中的后台哈希/用户名仅作为原记录保留，不再认证，也不复制到 ID。旧密码恢复命令会在读取配置/打开库之前拒绝并提示新入口。必须同步更新服务端与 Web。
+旧网页后台、后台 Cookie、后台密码登录和旧管理监听已删除；旧数据库中的后台哈希/用户名仅作为原记录保留，不再认证，也不复制到 ID。旧密码恢复命令会在读取配置/打开库之前拒绝并提示新入口。必须同步更新服务端与 Web。
 
 ## 频道类型、密码与升级
 
@@ -139,14 +143,14 @@ ycall-server backup /不存在的新路径/ycall.sqlite3
 
 ## Compose
 
-构建上下文仅为服务端目录，无 Node.js/Web 构建步骤。进入 `Ycall_Server/`，复制 `.env.example` 为 `.env.ycall`，设置实际 HTTPS/WSS 来源、媒体公网 IP 及自己的非默认端口（示例 3040/3041/30500 仅为占位，部署须覆盖）：
+构建上下文仅为服务端目录，无 Node.js/Web 构建步骤。进入 `Ycall_Server/`，复制 `.env.example` 为 `.env.ycall`，设置实际 HTTPS/WSS 来源、媒体公网 IP 及自己选择的非常用端口。**仓库公开默认（控制/文件 TCP 21847、语音 UDP 27613、回环 health TCP 29158）仅供本机与示例，实际部署必须在 `.env.ycall` 中覆盖，不能直接使用：**
 
 ```sh
 docker compose --env-file .env.ycall -f compose.yaml build
 docker compose --env-file .env.ycall -f compose.yaml up -d
 ```
 
-通信服务没有网页后台管理监听。移除旧 compose.admin.yaml 覆盖、3041 端口映射及 /admin/、/api/admin/ 反向代理，不将这些旧规则转发到 ID。`YCALL_BIND` 是 TLS 1.3 入口，Compose 只发布控制/文件 TCP 与媒体 UDP；`YCALL_HEALTH_BIND` 仅容器回环、不发布；`YCALL_CONTAINER_TLS_PORT` / `YCALL_CONTAINER_HEALTH_PORT` 可在 `.env.ycall` 改容器端口，`YCALL_HTTP_PORT` 改宿主发布端口。旧部署实例由部署者备份数据库+`.files`+`.tls` 后更新，本轮未操作真实服务。
+通信服务没有网页后台管理监听。移除旧 compose.admin.yaml 覆盖、旧管理端口映射及 /admin/、/api/admin/ 反向代理，不将这些旧规则转发到 ID。`YCALL_BIND` 是 TLS 1.3 入口，Compose 只发布控制/文件 TCP 与媒体 UDP；`YCALL_HEALTH_BIND` 仅容器回环（示例 29158）、不发布到容器外；`YCALL_CONTAINER_TLS_PORT` / `YCALL_CONTAINER_HEALTH_PORT` 可在 `.env.ycall` 改容器端口，`YCALL_HTTP_PORT` 改宿主发布端口。旧部署实例由部署者备份数据库+`.files`+`.tls` 后更新，本轮未操作真实服务。
 
 沿用现有部署时显式使用原 Compose 项目名和原 `site-data` 卷。新数据库为 `/app/data/ycall.sqlite3`，旧 TS 数据库与 `master.key` 不被打开。当前环境没有可用 Docker，Linux 构建/UDP/NAT/卷恢复/SIGTERM 仍待目标环境实机验证。
 

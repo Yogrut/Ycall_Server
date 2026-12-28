@@ -32,14 +32,14 @@ use ycall_server::server::{router, App};
 use ycall_server::store::Store;
 use ycall_server::tls::{cert_path, key_path, tls_root, TlsIdentity};
 
-fn config(database: PathBuf) -> Config {
+fn config(database: PathBuf, origin: &str) -> Config {
     Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         plaintext_bind: None,
         health_bind: None,
         database,
-        origins: vec!["https://localhost:3040".into()],
-        server_origins: vec!["https://localhost:3040".into()],
+        origins: vec![origin.to_owned()],
+        server_origins: vec![origin.to_owned()],
         media_bind: "127.0.0.1".parse().unwrap(),
         media_public: None,
         media_port: 0,
@@ -409,7 +409,8 @@ async fn tls_fixture() -> TlsFixture {
     .await
     .unwrap();
     let addr = axum::serve::Listener::local_addr(&listener).unwrap();
-    let app = App::new(config(database), store).await.unwrap();
+    let origin = format!("https://localhost:{}", addr.port());
+    let app = App::new(config(database, &origin), store).await.unwrap();
     let listener = listener.tap_io(|_| {});
     let routes = router(app.clone());
     let cancel = app.shutdown.clone();
@@ -494,9 +495,9 @@ async fn tls_listener_accepts_pinned_spki_and_keeps_connect_info_without_health(
     // this exercises ConnectInfo and the normal control/auth router end to end.
     let private = SigningKey::random(&mut rand::rngs::OsRng);
     let public = STANDARD.encode(private.verifying_key().to_encoded_point(false).as_bytes());
-    let audience = "https://localhost:3040";
+    let audience = format!("https://localhost:{}", fixture.addr.port());
     let signature: Signature =
-        private.sign(identity::challenge(&server, &nonce, audience).as_bytes());
+        private.sign(identity::challenge(&server, &nonce, &audience).as_bytes());
     socket
         .send(Message::Text(
             serde_json::json!({
@@ -629,7 +630,7 @@ fn server_command() -> tokio::process::Command {
         .env_clear()
         .env("YCALL_MEDIA_BIND", "127.0.0.1")
         .env("YCALL_ALLOWED_ORIGINS", "http://localhost:5173")
-        .env("YCALL_SERVER_ORIGINS", "http://localhost:3040")
+        .env("YCALL_SERVER_ORIGINS", "http://localhost")
         .env("YCALL_STATS_INTERVAL_MS", "0")
         .env("RUST_LOG", "ycall_server=info")
         .env("NO_COLOR", "1")

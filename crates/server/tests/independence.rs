@@ -93,7 +93,6 @@ impl Fixture {
                     .to_string(),
             )
             .env("YCALL_ALLOWED_ORIGINS", "http://localhost:5173")
-            .env("YCALL_SERVER_ORIGINS", "http://localhost:3040")
             // All account settings are deliberately unusable and must never be parsed.
             .env(
                 "YCALL_WEB_DATABASE",
@@ -130,7 +129,11 @@ impl Fixture {
                 "YCALL_PLAINTEXT_BIND",
                 format!("127.0.0.1:{plaintext_port}"),
             )
-            .env("YCALL_HEALTH_BIND", format!("127.0.0.1:{health_port}"));
+            .env("YCALL_HEALTH_BIND", format!("127.0.0.1:{health_port}"))
+            .env(
+                "YCALL_SERVER_ORIGINS",
+                format!("http://127.0.0.1:{plaintext_port}"),
+            );
         command.arg("serve");
         if let Some(value) = legacy {
             command.env("YCALL_WEB_ENABLED", value);
@@ -179,7 +182,7 @@ impl Fixture {
         let Event::Challenge { server, nonce, .. } = event(&mut socket).await else {
             panic!("challenge missing")
         };
-        let audience = "http://localhost:3040";
+        let audience = base;
         let signature: Signature = self
             .key
             .sign(identity::challenge(&server, &nonce, audience).as_bytes());

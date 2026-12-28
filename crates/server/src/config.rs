@@ -7,6 +7,14 @@ use std::{
 
 pub const DEFAULT_CONTROL_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_STATS_INTERVAL_MS: u64 = 30_000;
+/// Public repository defaults. They are intentionally uncommon but published;
+/// real deployments must override them with their own chosen ports.
+pub const DEFAULT_CONTROL_PORT: u16 = 21847;
+pub const DEFAULT_MEDIA_PORT: u16 = 27613;
+/// Port used by the optional loopback-only health listener when enabled
+/// (Docker/compose examples enable it). The native server default is disabled.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DEFAULT_HEALTH_PORT: u16 = 29158;
 const MIN_CONTROL_TIMEOUT_MS: u64 = 100;
 const MAX_CONTROL_TIMEOUT_MS: u64 = 600_000;
 const MIN_STATS_INTERVAL_MS: u64 = 10;
@@ -31,17 +39,15 @@ impl Config {
         let value =
             |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
         if std::env::var_os("YCALL_MEDIA_PORTS").is_some() {
-            bail!("YCALL_MEDIA_PORTS 已移除；请改为单端口 YCALL_MEDIA_PORT=30500");
+            bail!("YCALL_MEDIA_PORTS 已移除；请改为单端口 YCALL_MEDIA_PORT={DEFAULT_MEDIA_PORT}");
         }
-        let media_port: u16 = value("YCALL_MEDIA_PORT", "30500").parse()?;
+        let media_port: u16 = value("YCALL_MEDIA_PORT", &DEFAULT_MEDIA_PORT.to_string()).parse()?;
         if media_port == 0 {
             bail!("媒体端口不能为 0");
         }
-        let origins = origins_list(&value("YCALL_ALLOWED_ORIGINS", "https://localhost:3040,https://127.0.0.1:3040,https://localhost:5173,https://127.0.0.1:5173"))?;
-        let server_origins = origins_list(&value(
-            "YCALL_SERVER_ORIGINS",
-            "https://localhost:3040,https://127.0.0.1:3040",
-        ))?;
+        let origins = origins_list(&value("YCALL_ALLOWED_ORIGINS", &default_allowed_origins()))?;
+        let server_origins =
+            origins_list(&value("YCALL_SERVER_ORIGINS", &default_server_origins()))?;
         if [
             "YCALL_ADMIN_ENABLED",
             "YCALL_ADMIN_BIND",
@@ -62,7 +68,7 @@ impl Config {
             std::env::var("YCALL_HEALTH_BIND").ok().as_deref(),
         )?;
         Ok(Self {
-            bind: value("YCALL_BIND", "127.0.0.1:3040").parse()?,
+            bind: value("YCALL_BIND", &default_bind()).parse()?,
             plaintext_bind,
             health_bind,
             database: value("YCALL_DATABASE", "data/ycall.sqlite3").into(),
@@ -78,6 +84,20 @@ impl Config {
             control_timeout,
         })
     }
+}
+
+fn default_bind() -> String {
+    format!("127.0.0.1:{DEFAULT_CONTROL_PORT}")
+}
+
+fn default_allowed_origins() -> String {
+    format!(
+        "https://localhost:{DEFAULT_CONTROL_PORT},https://127.0.0.1:{DEFAULT_CONTROL_PORT},https://localhost:5173,https://127.0.0.1:5173"
+    )
+}
+
+fn default_server_origins() -> String {
+    format!("https://localhost:{DEFAULT_CONTROL_PORT},https://127.0.0.1:{DEFAULT_CONTROL_PORT}")
 }
 
 fn env_millis(key: &str, default_ms: u64) -> Result<u64> {
@@ -178,33 +198,81 @@ fn optional_loopback_bind(key: &str, raw: Option<&str>) -> Result<Option<SocketA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn default_ports_are_the_documented_uncommon_values_and_not_retired() {
+        const RETIRED_DEFAULT_PORTS: [u16; 3] = [3040, 3041, 30500];
+        assert_eq!(DEFAULT_CONTROL_PORT, 21847);
+        assert_eq!(DEFAULT_MEDIA_PORT, 27613);
+        assert_eq!(DEFAULT_HEALTH_PORT, 29158);
+        for port in [
+            DEFAULT_CONTROL_PORT,
+            DEFAULT_MEDIA_PORT,
+            DEFAULT_HEALTH_PORT,
+        ] {
+            assert!(
+                !RETIRED_DEFAULT_PORTS.contains(&port),
+                "default {port} must not reuse a retired port"
+            );
+        }
+        assert_eq!(default_bind(), format!("127.0.0.1:{DEFAULT_CONTROL_PORT}"));
+        assert_eq!(
+            default_allowed_origins(),
+            format!(
+                "https://localhost:{DEFAULT_CONTROL_PORT},https://127.0.0.1:{DEFAULT_CONTROL_PORT},https://localhost:5173,https://127.0.0.1:5173"
+            )
+        );
+        assert_eq!(
+            default_server_origins(),
+            format!(
+                "https://localhost:{DEFAULT_CONTROL_PORT},https://127.0.0.1:{DEFAULT_CONTROL_PORT}"
+            )
+        );
+    }
+
     #[test]
     fn exact_origins_accept_http_and_https_but_reject_credentials_and_paths() {
-        assert!(origins_list("https://voice.example,http://127.0.0.1:3040,http://remote.example:3040,http://192.168.1.2:3040").is_ok());
-        for origin in [
-            "",
-            "*",
-            "https://*.example",
-            "https://user@voice.example",
-            "https://voice.example/",
-            "https://voice.example?a=b",
-            "http://localhost:3040.attacker.example",
-        ] {
-            assert!(origins_list(origin).is_err(), "{origin}");
+        let port = temp_port();
+        assert!(
+            origins_list(&format!(
+                "https://voice.example,http://127.0.0.1:{port},http://remote.example:{port},http://192.168.1.2:{port}"
+            ))
+            .is_ok()
+        );
+        let mut invalid = vec![
+            String::new(),
+            "*".into(),
+            "https://*.example".into(),
+            "https://user@voice.example".into(),
+            "https://voice.example/".into(),
+            "https://voice.example?a=b".into(),
+        ];
+        invalid.push(format!("http://localhost:{port}.attacker.example"));
+        for origin in invalid {
+            assert!(origins_list(&origin).is_err(), "{origin}");
         }
     }
 
     #[test]
     fn wss_and_ws_origins_normalize_to_https_and_http() {
-        let normalized = origins_list(
-            "wss://voice.example,ws://127.0.0.1:3040,wss://voice.example:443,https://secure.example:8443",
-        )
+        let port = temp_port();
+        let normalized = origins_list(&format!(
+            "wss://voice.example,ws://127.0.0.1:{port},wss://voice.example:443,https://secure.example:8443"
+        ))
         .unwrap();
         assert_eq!(
             normalized,
             vec![
                 "https://voice.example",
-                "http://127.0.0.1:3040",
+                &format!("http://127.0.0.1:{port}"),
                 "https://voice.example",
                 "https://secure.example:8443",
             ]
@@ -220,6 +288,7 @@ mod tests {
 
     #[test]
     fn plaintext_and_health_binds_must_be_loopback_and_are_optional() {
+        let port = temp_port();
         assert!(optional_loopback_bind("YCALL_PLAINTEXT_BIND", None)
             .unwrap()
             .is_none());
@@ -227,18 +296,22 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(
-            optional_loopback_bind("YCALL_PLAINTEXT_BIND", Some("127.0.0.1:3041"))
+            optional_loopback_bind("YCALL_PLAINTEXT_BIND", Some(&format!("127.0.0.1:{port}")))
                 .unwrap()
                 .is_some()
         );
         assert!(
-            optional_loopback_bind("YCALL_HEALTH_BIND", Some("[::1]:3042"))
+            optional_loopback_bind("YCALL_HEALTH_BIND", Some(&format!("[::1]:{port}")))
                 .unwrap()
                 .is_some()
         );
-        for value in ["0.0.0.0:3041", "[::]:3041", "192.0.2.1:3041"] {
+        for value in [
+            format!("0.0.0.0:{port}"),
+            format!("[::]:{port}"),
+            format!("192.0.2.1:{port}"),
+        ] {
             assert!(
-                optional_loopback_bind("YCALL_HEALTH_BIND", Some(value)).is_err(),
+                optional_loopback_bind("YCALL_HEALTH_BIND", Some(&value)).is_err(),
                 "{value}"
             );
         }
