@@ -79,7 +79,7 @@ impl ChannelLifetime {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, TS, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TextScope {
     #[default]
@@ -188,6 +188,38 @@ pub struct ServerSettings {
     pub config: ServerConfig,
     pub limits: FileLimits,
     pub password_required: bool,
+    #[serde(default)]
+    pub chat: ChatSettings,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TextRetention {
+    #[default]
+    Keep,
+    Days {
+        days: u32,
+    },
+    RecentPerChannel {
+        limit: u32,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSettings {
+    #[ts(type = "number")]
+    pub attachment_max_bytes: u64,
+    pub text_retention: TextRetention,
+    /// Zero means attachments are kept forever.
+    pub attachment_retention_days: u32,
+}
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            attachment_max_bytes: 25 * 1024 * 1024,
+            text_retention: TextRetention::Keep,
+            attachment_retention_days: 30,
+        }
+    }
 }
 #[derive(Debug, Deserialize, Serialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -247,6 +279,15 @@ pub enum Command {
         #[serde(default)]
         text: String,
     },
+    History {
+        request: String,
+        #[serde(default)]
+        scope: TextScope,
+        #[serde(default)]
+        before: Option<String>,
+        #[serde(default)]
+        limit: Option<u16>,
+    },
     VoiceStop {
         request: String,
     },
@@ -279,6 +320,7 @@ impl Command {
             | Self::Join { request, .. }
             | Self::Text { request, .. }
             | Self::Attachment { request, .. }
+            | Self::History { request, .. }
             | Self::VoiceStop { request }
             | Self::Voice { request }
             | Self::Controls { request, .. }
@@ -342,6 +384,9 @@ pub enum ManagementCommand {
     FileLimits {
         limits: FileLimits,
     },
+    ChatSettings {
+        settings: ChatSettings,
+    },
     Channel {
         id: Option<String>,
         name: String,
@@ -381,7 +426,7 @@ impl Default for FileLimits {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq)]
 pub struct FileEntry {
     #[serde(default)]
     #[ts(type = "number | null", optional)]
@@ -390,6 +435,56 @@ pub struct FileEntry {
     pub name: String,
     #[ts(type = "number")]
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<AttachmentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thumbnail: Option<ThumbnailInfo>,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    #[default]
+    File,
+}
+impl AttachmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::File => "file",
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq, Eq)]
+pub struct ThumbnailInfo {
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq)]
+pub struct HistoryMessage {
+    #[ts(type = "number")]
+    pub seq: i64,
+    pub uid: String,
+    pub nickname: String,
+    pub text: String,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[serde(default)]
+    pub attachment: Option<FileEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
@@ -431,6 +526,9 @@ pub enum Event {
         /// Advertises that this server supports `Auth.reconnect` takeover.
         #[serde(default)]
         reconnect: bool,
+        /// Advertises durable message history and live message sequence fields.
+        #[serde(default)]
+        chat_history: bool,
     },
     Welcome {
         #[serde(default)]
@@ -454,11 +552,23 @@ pub enum Event {
         nickname: String,
         channel: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        seq: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        created_at: Option<i64>,
     },
     ServerText {
         uid: String,
         nickname: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        seq: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        created_at: Option<i64>,
     },
     Attachment {
         uid: String,
@@ -467,6 +577,21 @@ pub enum Event {
         file: FileEntry,
         #[serde(default)]
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        seq: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        created_at: Option<i64>,
+    },
+    History {
+        request: String,
+        scope: TextScope,
+        #[serde(default)]
+        channel: Option<String>,
+        messages: Vec<HistoryMessage>,
+        #[serde(default)]
+        next: Option<String>,
     },
     FileDeleted {
         channel: String,
@@ -494,5 +619,6 @@ pub fn export(output: &std::path::Path) -> Result<(), ts_rs::ExportError> {
     Command::export_all(&config)?;
     FileLimits::export_all(&config)?;
     FileEntry::export_all(&config)?;
+    ChatSettings::export_all(&config)?;
     Event::export_all(&config)
 }

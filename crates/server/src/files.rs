@@ -1,7 +1,8 @@
 use crate::{
-    protocol::{FileEntry, FileLimits},
+    history::attachment_kind_from_sql,
+    protocol::{AttachmentKind, FileEntry, FileLimits, ThumbnailInfo},
     server::App,
-    store::{Busy, Rejected, Store},
+    store::{is_storage_full, Busy, Rejected, StorageFull, Store},
 };
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -18,7 +19,8 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    io::{BufReader, Read},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -32,8 +34,15 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 
 const TRANSFERS: usize = 4;
-const MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
+const THUMBNAIL_EDGE: u32 = 512;
+const THUMBNAIL_JPEG_QUALITY: u8 = 80;
+const IMAGE_EDGE_LIMIT: u32 = 8192;
+const IMAGE_PIXEL_LIMIT: u64 = 24_000_000;
+const IMAGE_ALLOC_LIMIT: u64 = 64 * 1024 * 1024;
+const ATTACHMENT_TOO_LARGE: &str = "附件超过大小上限，请上传到频道文件";
+const ATTACHMENT_IMAGE_INVALID: &str =
+    "图片无法解析或尺寸超过限制，请压缩后重试；大文件请上传到频道文件";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileKind {
     Channel,
@@ -148,6 +157,15 @@ impl From<anyhow::Error> for Error {
         if error.downcast_ref::<Busy>().is_some() {
             return Self(StatusCode::SERVICE_UNAVAILABLE, "通信存储繁忙");
         }
+        if let Some(full) = error.downcast_ref::<StorageFull>() {
+            return Self(StatusCode::INSUFFICIENT_STORAGE, full.0);
+        }
+        if is_storage_full(&error) {
+            return Self(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "服务器存储空间不足，文件未保存",
+            );
+        }
         if let Some(rejected) = error.downcast_ref::<Rejected>() {
             return Self(StatusCode::BAD_REQUEST, rejected.0);
         }
@@ -208,12 +226,16 @@ impl Files {
         })
         .await??;
         // Only incomplete objects reserved by this database are removed. No user
-        // filename is ever used as a filesystem path.
+        // filename is ever used as a filesystem path. `ready=-1` marks a message
+        // attachment whose message is already gone and whose object/row cleanup
+        // must be resumed here after a crash or failed deletion. A locked object
+        // stays indexed so startup can continue and the next recovery retries it.
+        let mut blocked = HashSet::new();
         loop {
             let pending = store
                 .call(|db| {
                     Ok(db
-                        .prepare("SELECT id,0 FROM files WHERE ready<=0 UNION ALL SELECT id,1 FROM attachments WHERE ready=0 LIMIT 100")?
+                        .prepare("SELECT id,0 FROM files WHERE ready<=0 UNION ALL SELECT id,1 FROM attachments WHERE ready<=0 LIMIT 100")?
                         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
                         .collect::<rusqlite::Result<Vec<_>>>()?)
                 })
@@ -221,21 +243,39 @@ impl Files {
             if pending.is_empty() {
                 break;
             }
+            let mut progressed = false;
             for (id, attachment) in pending {
+                if blocked.contains(&id) {
+                    continue;
+                }
                 uuid::Uuid::parse_str(&id).context("文件索引 ID 损坏")?;
-                remove_object(root.join(&id)).await?;
-                store
-                    .discard_file(
-                        id,
-                        if attachment {
-                            FileKind::Attachment
-                        } else {
-                            FileKind::Channel
-                        },
-                    )
-                    .await?;
+                match remove_object(root.join(&id)).await {
+                    Ok(()) => {
+                        store
+                            .discard_file(
+                                id,
+                                if attachment {
+                                    FileKind::Attachment
+                                } else {
+                                    FileKind::Channel
+                                },
+                            )
+                            .await?;
+                        progressed = true;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "startup file cleanup failed; keeping index for retry");
+                        blocked.insert(id);
+                    }
+                }
+            }
+            if !progressed {
+                break;
             }
         }
+        // Defensive repair: a message must never point at a missing/unpublished
+        // attachment, and no thumbnail may outlive its attachment.
+        crate::history::repair_history_references(store).await?;
         let limits = store.file_limits().await?;
         Ok(Self {
             root,
@@ -441,12 +481,61 @@ impl Store {
         })
         .await
     }
-    async fn discard_file(&self, id: String, kind: FileKind) -> Result<()> {
+    /// Finish a chat attachment upload: metadata, thumbnail and `ready=1` commit
+    /// atomically. The row stays `published=0` until its message is inserted.
+    pub(crate) async fn complete_attachment(
+        &self,
+        id: String,
+        size: u64,
+        spec: AnalyzedAttachment,
+    ) -> Result<FileEntry> {
         self.call(move |db| {
-            db.execute(
-                &format!("DELETE FROM {} WHERE id=?1 AND ready<=0", kind.table()),
-                [id],
+            let tx = db.transaction()?;
+            let changed = tx.execute(
+                "UPDATE attachments SET size=?2,ready=1,created=unixepoch(),kind=?3,mime=?4,width=?5,height=?6,legacy=0 WHERE id=?1 AND ready=0",
+                params![id, size, spec.kind.as_str(), spec.mime, spec.width, spec.height],
             )?;
+            if changed != 1 {
+                bail!("文件上传索引丢失");
+            }
+            if let Some(thumbnail) = spec.thumbnail {
+                tx.execute(
+                    "INSERT INTO attachment_thumbnails(attachment_id,mime,width,height,bytes,created_at) VALUES(?1,?2,?3,?4,?5,unixepoch())",
+                    params![id, thumbnail.mime, thumbnail.width, thumbnail.height, thumbnail.bytes],
+                )?;
+            }
+            let entry = attachment_entry(&tx, &id, false)?.context("附件元数据缺失")?;
+            tx.commit()?;
+            Ok(entry)
+        })
+        .await
+    }
+    pub(crate) async fn discard_file(&self, id: String, kind: FileKind) -> Result<()> {
+        self.call(move |db| {
+            match kind {
+                FileKind::Channel => {
+                    db.execute("DELETE FROM files WHERE id=?1 AND ready<=0", [id])?;
+                }
+                FileKind::Attachment => {
+                    let tx = db.transaction()?;
+                    let pending: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1 AND ready<=0)",
+                        [&id],
+                        |r| r.get(0),
+                    )?;
+                    if pending {
+                        tx.execute(
+                            "DELETE FROM attachment_thumbnails WHERE attachment_id=?1",
+                            [&id],
+                        )?;
+                        // Defensive: message deletion and ready=-1 are committed
+                        // together, so this only matters for a damaged database.
+                        tx.execute("DELETE FROM messages WHERE attachment_id=?1", [&id])?;
+                        tx.execute("DELETE FROM attachments WHERE id=?1 AND ready<=0", [&id])?;
+                    }
+                    tx.commit()?;
+                }
+            }
             Ok(())
         })
         .await
@@ -501,36 +590,48 @@ impl Store {
         kind: FileKind,
     ) -> Result<Option<FileEntry>> {
         self.call(move |db| {
+            match kind {
+                FileKind::Channel => Ok(db
+                    .query_row(
+                        "SELECT id,name,size,created FROM files WHERE channel=?1 AND id=?2 AND ready=1",
+                        params![channel, id],
+                        row,
+                    )
+                    .optional()?),
+                FileKind::Attachment => {
+                    let exists: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1 AND channel=?2 AND ready=1 AND published=1)",
+                        params![id, channel],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        return Ok(None);
+                    }
+                    Ok(attachment_entry(db, &id, true)?)
+                }
+            }
+        })
+        .await
+    }
+    /// Images are served to the message UI through their EXIF-free SQLite
+    /// thumbnail. Channel files and legacy (v16) attachments have no thumbnail.
+    pub(crate) async fn attachment_thumbnail(
+        &self,
+        channel: String,
+        id: String,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        self.call(move |db| {
             Ok(db
                 .query_row(
-                    &format!(
-                        "SELECT id,name,size,created FROM {} WHERE channel=?1 AND id=?2 AND ready=1{}",
-                        kind.table(),
-                        if kind == FileKind::Attachment {
-                            " AND published=1"
-                        } else {
-                            ""
-                        }
-                    ),
-                    params![channel, id],
-                    row,
+                    "SELECT t.mime,t.bytes FROM attachment_thumbnails t
+                     JOIN attachments a ON a.id=t.attachment_id
+                     WHERE t.attachment_id=?1 AND a.channel=?2 AND a.ready=1 AND a.published=1",
+                    params![id, channel],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
                 )
                 .optional()?)
         })
         .await
-    }
-    pub(crate) async fn publish_attachment(
-        &self,
-        channel: String,
-        owner: String,
-        id: String,
-    ) -> Result<Option<FileEntry>> {
-        self.call(move |db| {
-            let tx = db.transaction()?;
-            if tx.execute("UPDATE attachments SET published=1 WHERE id=?1 AND channel=?2 AND owner=?3 AND ready=1 AND published=0",params![id,channel,owner])? != 1 { return Ok(None); }
-            let entry=tx.query_row("SELECT id,name,size,created FROM attachments WHERE id=?1",[id],row)?;
-            tx.commit()?; Ok(Some(entry))
-        }).await
     }
     pub(crate) async fn mark_file_deleted(
         &self,
@@ -561,7 +662,110 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
         name: r.get(1)?,
         size: r.get(2)?,
         created: r.get(3)?,
+        kind: None,
+        mime: None,
+        width: None,
+        height: None,
+        thumbnail: None,
     })
+}
+/// Read an attachment's public metadata. History, live attachment events and
+/// download/ticket lookups all use this function so kind, MIME, dimensions and
+/// thumbnail presence never diverge between paths.
+pub(crate) fn attachment_entry(
+    db: &rusqlite::Connection,
+    id: &str,
+    published_only: bool,
+) -> rusqlite::Result<Option<FileEntry>> {
+    let row = db
+        .query_row(
+            "SELECT id,name,size,created,kind,mime,width,height FROM attachments
+             WHERE id=?1 AND ready=1 AND (?2=0 OR published=1)",
+            params![id, published_only],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<u32>>(6)?,
+                    r.get::<_, Option<u32>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, size, created, kind, mime, width, height)) = row else {
+        return Ok(None);
+    };
+    let thumbnail = db
+        .query_row(
+            "SELECT mime,width,height FROM attachment_thumbnails WHERE attachment_id=?1",
+            [&id],
+            |r| {
+                Ok(ThumbnailInfo {
+                    mime: r.get(0)?,
+                    width: r.get(1)?,
+                    height: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(Some(FileEntry {
+        id,
+        name,
+        size,
+        created,
+        kind: Some(attachment_kind_from_sql(&kind)),
+        mime: Some(mime),
+        width,
+        height,
+        thumbnail,
+    }))
+}
+
+pub(crate) struct ThumbnailBlob {
+    pub(crate) mime: &'static str,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Result of server-side content inspection for a finished upload.
+pub(crate) struct AnalyzedAttachment {
+    pub(crate) kind: AttachmentKind,
+    pub(crate) mime: &'static str,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) thumbnail: Option<ThumbnailBlob>,
+}
+
+/// Delete a pending (`ready=-1`) attachment object and then its DB row. The
+/// message was already deleted in the same transaction that set `ready=-1`, so
+/// any failure here leaves a durable, retryable marker and never an orphan file
+/// that the database forgot about. Existing downloads/tickets are invalidated.
+pub(crate) async fn purge_pending_attachment(files: &Files, store: &Store, id: &str) -> Result<()> {
+    uuid::Uuid::parse_str(id).context("附件索引 ID 损坏")?;
+    files.invalidate(id);
+    let mut last_error = None;
+    for attempt in 0..5 {
+        match remove_object(files.root.join(id)).await {
+            Ok(()) => {
+                store
+                    .discard_file(id.to_owned(), FileKind::Attachment)
+                    .await?;
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 4 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("删除附件对象失败")))
 }
 fn origin(app: &App, headers: &HeaderMap) -> Api<()> {
     if let Some(value) = headers.get(header::ORIGIN) {
@@ -766,11 +970,18 @@ async fn attachment_limits(
 ) -> Api<Json<serde_json::Value>> {
     access(&app, &headers, &channel, Some(Direction::Attach)).await?;
     let limits = app.files.limits();
+    let max_bytes = app.chat.read().unwrap().attachment_max_bytes;
     Ok(Json(json!({"limits": FileLimits {
-        max_bytes: MESSAGE_BYTES,
+        max_bytes,
         upload_bps: limits.upload_bps,
         download_bps: limits.download_bps,
     }})))
+}
+fn upload_too_large(kind: FileKind) -> Error {
+    match kind {
+        FileKind::Attachment => Error(StatusCode::PAYLOAD_TOO_LARGE, ATTACHMENT_TOO_LARGE),
+        FileKind::Channel => Error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过单文件大小上限"),
+    }
 }
 async fn upload_with(
     app: Arc<App>,
@@ -787,7 +998,7 @@ async fn upload_with(
     let _cancel_on_disconnect = access.cancel.clone().drop_guard();
     let permit = app.files.reserve(&app)?;
     let max = if kind == FileKind::Attachment {
-        MESSAGE_BYTES
+        app.chat.read().unwrap().attachment_max_bytes
     } else {
         app.files.limits().max_bytes
     };
@@ -801,10 +1012,7 @@ async fn upload_with(
         })
         .transpose()?;
     if length.is_some_and(|n| n > max) {
-        return Err(Error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "文件超过单文件大小上限",
-        ));
+        return Err(upload_too_large(kind));
     }
     // The worker owns reservation, file and cleanup even if the HTTP handler drops.
     tokio::spawn(async move {
@@ -859,7 +1067,7 @@ async fn upload_owned(
             size = size
                 .checked_add(chunk.len() as u64)
                 .filter(|n| *n <= max)
-                .ok_or(Error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过单文件大小上限"))?;
+                .ok_or_else(|| upload_too_large(kind))?;
             while !chunk.is_empty() {
                 let n = tokio::select! {
                     biased;
@@ -879,13 +1087,31 @@ async fn upload_owned(
         }
         file.sync_all().await?;
         drop(file);
-        app.finish_file(&access, id.clone(), size, kind).await?;
-        Ok(FileEntry {
-            id: id.clone(),
-            name: location.name,
-            size,
-            created: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64),
-        })
+        match kind {
+            FileKind::Channel => {
+                app.finish_file(&access, id.clone(), size, kind).await?;
+                Ok(FileEntry {
+                    id: id.clone(),
+                    name: location.name,
+                    size,
+                    created: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64),
+                    kind: None,
+                    mime: None,
+                    width: None,
+                    height: None,
+                    thumbnail: None,
+                })
+            }
+            FileKind::Attachment => {
+                // Decoding/thumbnail encoding runs off the async workers; the
+                // uploaded bytes are on disk and the row is still `ready=0`.
+                let analyzed_path = path.clone();
+                let spec = tokio::task::spawn_blocking(move || analyze_attachment(&analyzed_path))
+                    .await
+                    .map_err(|error| Error::from(anyhow::Error::from(error)))??;
+                app.finish_attachment(&access, id.clone(), size, spec).await
+            }
+        }
     }.await;
     if result.is_err() {
         // Keep the reservation if disk cleanup fails, so startup can recover it.
@@ -993,6 +1219,37 @@ async fn attachment_preview(
 ) -> Api<Response> {
     preview_with(app, channel, id, headers, FileKind::Attachment).await
 }
+async fn attachment_thumbnail_route(
+    State(app): State<Arc<App>>,
+    Path((channel, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Api<Response> {
+    let access = access(&app, &headers, &channel, Some(Direction::MessageRead)).await?;
+    let (mime, bytes) = app
+        .store
+        .attachment_thumbnail(channel, id)
+        .await?
+        .ok_or(Error(StatusCode::NOT_FOUND, "缩略图不存在"))?;
+    if access.cancel.is_cancelled() {
+        return Err(denied());
+    }
+    Ok(thumbnail_response(mime, bytes))
+}
+fn thumbnail_response(mime: String, bytes: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
 async fn preview_with(
     app: Arc<App>,
     channel: String,
@@ -1001,6 +1258,21 @@ async fn preview_with(
     kind: FileKind,
 ) -> Api<Response> {
     let access = access(&app, &headers, &channel, kind.read_direction()).await?;
+    // New chat images always have a server-generated, EXIF-free thumbnail;
+    // `/preview` serves it instead of the original bytes. Channel files and
+    // legacy v16 attachments keep the previous original-image preview path.
+    if kind == FileKind::Attachment {
+        if let Some((mime, bytes)) = app
+            .store
+            .attachment_thumbnail(channel.clone(), id.clone())
+            .await?
+        {
+            if access.cancel.is_cancelled() {
+                return Err(denied());
+            }
+            return Ok(thumbnail_response(mime, bytes));
+        }
+    }
     let entry = app
         .store
         .download_file(channel, id, kind)
@@ -1108,6 +1380,180 @@ async fn file_response(
         .into_response())
 }
 
+const IMAGE_FTYP_BRANDS: [[u8; 4]; 12] = [
+    *b"heic", *b"heix", *b"hevc", *b"hevx", *b"mif1", *b"msf1", *b"avif", *b"avis", *b"heim",
+    *b"heis", *b"hevm", *b"hevs",
+];
+const VIDEO_FTYP_BRANDS: [[u8; 4]; 26] = [
+    *b"isom", *b"iso2", *b"iso3", *b"iso4", *b"iso5", *b"iso6", *b"iso7", *b"iso8", *b"iso9",
+    *b"mp41", *b"mp42", *b"mp71", *b"M4V ", *b"M4VH", *b"M4VP", *b"MSNV", *b"qt  ", *b"f4v ",
+    *b"F4V ", *b"avc1", *b"dash", *b"mmp4", *b"NDAS", *b"NDSC", *b"NDSH", *b"NDSM",
+];
+
+fn invalid_attachment_image() -> Error {
+    Error(StatusCode::UNPROCESSABLE_ENTITY, ATTACHMENT_IMAGE_INVALID)
+}
+
+fn read_prefix(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; limit];
+    let mut filled = 0;
+    while filled < limit {
+        match file.read(&mut buffer[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    buffer.truncate(filled);
+    Ok(buffer)
+}
+
+/// Detect the small set of video containers we accept. This is deliberately
+/// stricter than "anything with an ftyp box": HEIC/AVIF/other image brands are
+/// image containers, and Matroska (non-WebM) is treated as a generic file.
+fn detect_video(prefix: &[u8]) -> Option<(AttachmentKind, &'static str)> {
+    if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
+        let major: [u8; 4] = prefix[8..12].try_into().ok()?;
+        if IMAGE_FTYP_BRANDS.contains(&major) {
+            return None;
+        }
+        let size = u32::from_be_bytes(prefix[0..4].try_into().ok()?) as usize;
+        let mut brands = vec![major];
+        let end = if size >= 16 {
+            size.min(prefix.len())
+        } else {
+            16.min(prefix.len())
+        };
+        let mut offset = 16;
+        while offset + 4 <= end {
+            if let Ok(brand) = <[u8; 4]>::try_from(&prefix[offset..offset + 4]) {
+                brands.push(brand);
+            }
+            offset += 4;
+        }
+        if brands.iter().any(|brand| VIDEO_FTYP_BRANDS.contains(brand)) {
+            let mime = if major == *b"qt  " {
+                "video/quicktime"
+            } else {
+                "video/mp4"
+            };
+            return Some((AttachmentKind::Video, mime));
+        }
+        return None;
+    }
+    if prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        && prefix.windows(4).any(|window| window == b"webm")
+    {
+        return Some((AttachmentKind::Video, "video/webm"));
+    }
+    None
+}
+
+fn analyze_attachment(path: &std::path::Path) -> Api<AnalyzedAttachment> {
+    let file = std::fs::File::open(path)?;
+    let reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    let format = reader.format();
+    if let Some(format) = format {
+        if matches!(
+            format,
+            image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP
+        ) {
+            return analyze_image(reader, format);
+        }
+    }
+    let prefix = read_prefix(path, 4096)?;
+    if let Some((kind, mime)) = detect_video(&prefix) {
+        return Ok(AnalyzedAttachment {
+            kind,
+            mime,
+            width: None,
+            height: None,
+            thumbnail: None,
+        });
+    }
+    Ok(AnalyzedAttachment {
+        kind: AttachmentKind::File,
+        mime: "application/octet-stream",
+        width: None,
+        height: None,
+        thumbnail: None,
+    })
+}
+
+fn analyze_image(
+    mut reader: image::ImageReader<BufReader<std::fs::File>>,
+    format: image::ImageFormat,
+) -> Api<AnalyzedAttachment> {
+    use image::{ImageDecoder as _, ImageFormat};
+    let mime = match format {
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Png => "image/png",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::WebP => "image/webp",
+        _ => return Err(invalid_attachment_image()),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(IMAGE_EDGE_LIMIT);
+    limits.max_image_height = Some(IMAGE_EDGE_LIMIT);
+    limits.max_alloc = Some(IMAGE_ALLOC_LIMIT);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|_| invalid_attachment_image())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|_| invalid_attachment_image())?;
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    if width == 0
+        || height == 0
+        || width > IMAGE_EDGE_LIMIT
+        || height > IMAGE_EDGE_LIMIT
+        || u64::from(width) * u64::from(height) > IMAGE_PIXEL_LIMIT
+    {
+        return Err(invalid_attachment_image());
+    }
+    // Never upscale: small images are re-encoded at their original dimensions.
+    let thumbnail_image = if width > THUMBNAIL_EDGE || height > THUMBNAIL_EDGE {
+        image.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
+    } else {
+        image
+    };
+    let (thumbnail_width, thumbnail_height) = (thumbnail_image.width(), thumbnail_image.height());
+    // Re-encoding from decoded pixels drops EXIF/GPS/comments. Orientation has
+    // already been applied above, so the thumbnail is upright.
+    let (thumbnail_mime, bytes) = if thumbnail_image.color().has_alpha() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        thumbnail_image
+            .write_to(&mut cursor, ImageFormat::Png)
+            .map_err(|_| invalid_attachment_image())?;
+        ("image/png", cursor.into_inner())
+    } else {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, THUMBNAIL_JPEG_QUALITY)
+            .encode_image(&thumbnail_image)
+            .map_err(|_| invalid_attachment_image())?;
+        ("image/jpeg", cursor.into_inner())
+    };
+    Ok(AnalyzedAttachment {
+        kind: AttachmentKind::Image,
+        mime,
+        width: Some(width),
+        height: Some(height),
+        thumbnail: Some(ThumbnailBlob {
+            mime: thumbnail_mime,
+            width: thumbnail_width,
+            height: thumbnail_height,
+            bytes,
+        }),
+    })
+}
+
 fn image_type(mut file: std::fs::File) -> Api<(std::fs::File, &'static str)> {
     use std::io::{BufReader, Seek};
     let mut reader = image::ImageReader::new(BufReader::new(&mut file)).with_guessed_format()?;
@@ -1193,6 +1639,10 @@ pub fn routes(app: &App) -> Router<Arc<App>> {
         .route(
             "/api/ycall/attachments/{channel}/{id}/preview",
             get(attachment_preview),
+        )
+        .route(
+            "/api/ycall/attachments/{channel}/{id}/thumbnail",
+            get(attachment_thumbnail_route),
         )
         .route("/api/ycall/file-download/{token}", get(download))
         .layer(DefaultBodyLimit::disable())

@@ -692,11 +692,13 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
         .request("GET", &preview, &stranger_token, Body::empty())
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "image/png");
-    assert_eq!(
-        response.into_body().collect().await.unwrap().to_bytes(),
-        bytes
-    );
+    // Chat image previews are now the server-generated, EXIF-free thumbnail
+    // (opaque images are JPEG), while the original bytes remain downloadable.
+    assert_eq!(response.headers()["content-type"], "image/jpeg");
+    let preview_bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_ne!(preview_bytes.as_ref(), bytes.as_slice());
+    let thumbnail = image::load_from_memory(&preview_bytes).unwrap();
+    assert_eq!((thumbnail.width(), thumbnail.height()), (8, 6));
     for path in [
         format!("/api/ycall/files/lobby/{id}/preview"),
         format!("/api/ycall/attachments/lobby/{channel_id}/preview"),
@@ -1807,6 +1809,23 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
             Body::from(bytes),
         )
         .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(value(response).await["message"]
+        .as_str()
+        .unwrap()
+        .contains("请上传到频道文件"));
+    let mut encoded = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 6)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let response = f
+        .request(
+            "PUT",
+            "/api/ycall/attachments/lobby/small.png",
+            &f.token,
+            Body::from(encoded.into_inner()),
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let id = value(response).await["id"].as_str().unwrap().to_owned();
     f.socket
@@ -2326,6 +2345,16 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
         .status(),
         StatusCode::OK
     );
+    // Attachment size follows ChatSettings, not the channel-file FileLimits.
+    assert_eq!(
+        f.admin(json!({
+            "type":"chat_settings",
+            "settings":{"attachment_max_bytes":1024,"text_retention":{"mode":"keep"},"attachment_retention_days":30}
+        }))
+        .await
+        .status(),
+        StatusCode::OK
+    );
     let limits = value(
         f.request(
             "GET",
@@ -2336,7 +2365,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
         .await,
     )
     .await;
-    assert_eq!(limits["limits"]["max_bytes"], 8 * 1024 * 1024);
+    assert_eq!(limits["limits"]["max_bytes"], 1024);
     assert_eq!(limits["limits"]["upload_bps"], 4096);
     assert_eq!(limits["limits"]["download_bps"], 4096);
     let response = f
@@ -2386,17 +2415,17 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     )
     .await;
     assert!(page["files"].as_array().unwrap().is_empty());
-    assert_eq!(
-        f.request(
+    let response = f
+        .request(
             "PUT",
             "/api/ycall/attachments/lobby/oversize.bin",
             &f.token,
-            Body::from(vec![0; 8 * 1024 * 1024 + 1])
+            Body::from(vec![0; 1025]),
         )
-        .await
-        .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+        .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("请上传到频道文件"));
     assert_eq!(
         f.group_rights(
             &f.uid,

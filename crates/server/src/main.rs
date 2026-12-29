@@ -180,6 +180,10 @@ async fn main() -> Result<()> {
     let mut services = tokio::task::JoinSet::new();
     let stats_task = stats_interval
         .map(|interval| ycall_server::server::spawn_stats_task(app.clone(), interval));
+    // Chat history/attachment retention runs in the background: initial pass at
+    // startup, then every 30 minutes or immediately after a settings change.
+    let history_task =
+        ycall_server::server::spawn_history_task(app.clone(), std::time::Duration::from_secs(1800));
     let token = app.shutdown.clone();
     services.spawn(
         axum::serve(
@@ -231,6 +235,7 @@ async fn main() -> Result<()> {
     if let Some(task) = stats_task {
         let _ = task.await;
     }
+    let _ = history_task.await;
     if let Some(result) = first {
         result??;
     }

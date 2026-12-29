@@ -1787,7 +1787,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            16
+            17
         );
     }
     #[tokio::test]
@@ -2167,7 +2167,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            16
+            17
         );
         assert_eq!(raw_groups(&db), after_raw);
         drop(db);

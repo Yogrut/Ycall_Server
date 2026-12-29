@@ -1,5 +1,6 @@
 pub mod config;
 pub mod files;
+mod history;
 pub mod identity;
 mod management;
 pub mod media;

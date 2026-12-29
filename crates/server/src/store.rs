@@ -37,6 +37,32 @@ impl std::fmt::Display for Busy {
     }
 }
 impl std::error::Error for Busy {}
+#[derive(Debug)]
+pub(crate) struct StorageFull(pub &'static str);
+impl std::fmt::Display for StorageFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for StorageFull {}
+/// True when any error in the chain reports SQLite FULL or an OS "disk full"
+/// write failure. Callers turn this into a clear user-visible error and never
+/// publish partial chat state.
+pub(crate) fn is_storage_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(sql) = cause.downcast_ref::<rusqlite::Error>() {
+            return matches!(
+                sql,
+                rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DiskFull
+            );
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::StorageFull
+                || matches!(io.raw_os_error(), Some(28 | 39 | 112 | 122));
+        }
+        false
+    })
+}
 impl AdminActor {
     pub(crate) fn audit_name(&self) -> &str {
         match self {
@@ -55,6 +81,12 @@ pub struct Identity {
     pub uid: String,
     pub admin: bool,
     pub banned: bool,
+}
+/// Result of removing temporary channels. `attachments` lists object IDs that
+/// were marked `ready=-1`; their files/thumbnails/rows are purged afterwards.
+pub(crate) struct CleanedChannels {
+    pub(crate) channels: Vec<String>,
+    pub(crate) attachments: Vec<String>,
 }
 impl Store {
     pub fn backup(source: &Path, destination: &Path) -> Result<()> {
@@ -151,7 +183,7 @@ impl Store {
             bail!("该数据库不属于 Ycall；旧账户/TS 数据库须原样保留，请使用单独路径");
         }
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 16 {
+        if version > 17 {
             bail!("Ycall 数据库版本较新，不能降级打开");
         }
         tx.execute_batch("PRAGMA application_id=1497579852; CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS identities(uid TEXT PRIMARY KEY,public_key TEXT NOT NULL,admin INTEGER NOT NULL DEFAULT 0,speak INTEGER NOT NULL DEFAULT 1,text INTEGER NOT NULL DEFAULT 0,banned INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT NOT NULL); PRAGMA user_version=2;")?;
@@ -230,7 +262,10 @@ impl Store {
         if version < 16 {
             crate::permissions::migrate_attachment_permission(&tx)?;
         }
-        tx.pragma_update(None, "user_version", 16)?;
+        if version < 17 {
+            crate::history::migrate(&tx)?;
+        }
+        tx.pragma_update(None, "user_version", 17)?;
         tx.execute(
             "INSERT OR IGNORE INTO config VALUES('server_id',?1)",
             [uuid::Uuid::new_v4().to_string()],
@@ -763,16 +798,33 @@ impl Store {
         })
         .await
     }
-    pub(crate) async fn cleanup_channels(&self, channel: Option<String>) -> Result<Vec<String>> {
+    /// Remove empty temporary channels together with their history and message
+    /// attachments. Channel files (`files` table) and legacy v16 attachments
+    /// keep protecting a channel from automatic removal, matching the previous
+    /// behavior for channel files. Returned attachment IDs still need object
+    /// deletion by the caller (`ready=-1` is the durable recovery marker).
+    pub(crate) async fn cleanup_channels(
+        &self,
+        channel: Option<String>,
+    ) -> Result<CleanedChannels> {
         self.call(move |c| {
             let tx = c.transaction()?;
-            let ids = tx.prepare("SELECT id FROM channels WHERE id!=(SELECT value FROM config WHERE key='default_channel') AND lifetime='temporary' AND (?1 IS NULL OR id=?1) AND NOT EXISTS(SELECT 1 FROM files WHERE channel=channels.id) AND NOT EXISTS(SELECT 1 FROM attachments WHERE channel=channels.id)")?.query_map(params![channel],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = tx.prepare("SELECT id FROM channels WHERE id!=(SELECT value FROM config WHERE key='default_channel') AND lifetime='temporary' AND (?1 IS NULL OR id=?1) AND NOT EXISTS(SELECT 1 FROM files WHERE channel=channels.id) AND NOT EXISTS(SELECT 1 FROM attachments WHERE channel=channels.id AND legacy=1)")?.query_map(params![channel],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut attachments = Vec::new();
             for id in &ids {
-                tx.execute("DELETE FROM folders WHERE channel=?1",[id])?;
-                permissions::remove_channel(&tx,id)?;
-                tx.execute("DELETE FROM channels WHERE id=?1",[id])?;
+                let pending = tx
+                    .prepare("SELECT id FROM attachments WHERE channel=?1 ORDER BY id")?
+                    .query_map([id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                attachments.extend(pending);
+                tx.execute("UPDATE attachments SET ready=-1 WHERE channel=?1", [id])?;
+                tx.execute("DELETE FROM messages WHERE channel=?1", [id])?;
+                tx.execute("DELETE FROM folders WHERE channel=?1", [id])?;
+                permissions::remove_channel(&tx, id)?;
+                tx.execute("DELETE FROM channels WHERE id=?1", [id])?;
             }
-            tx.commit()?; Ok(ids)
+            tx.commit()?;
+            Ok(CleanedChannels { channels: ids, attachments })
         }).await
     }
     pub async fn delete_channel(
@@ -780,11 +832,13 @@ impl Store {
         actor: AdminActor,
         id: String,
         occupants: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.call(move |c| {
             let tx = c.transaction()?;
             permissions::require(&tx, &actor, DeleteChannel, Some(&id))?;
-            for uid in occupants { permissions::protect(&tx, &actor, &uid)?; }
+            for uid in occupants {
+                permissions::protect(&tx, &actor, &uid)?;
+            }
             if id
                 == tx.query_row(
                     "SELECT value FROM config WHERE key='default_channel'",
@@ -794,21 +848,45 @@ impl Store {
             {
                 bail!(Rejected("不能删除默认频道"));
             }
-            if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE channel=?1 UNION ALL SELECT 1 FROM attachments WHERE channel=?1)",
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1)",
                 [&id],
                 |r| r.get::<_, bool>(0),
             )? {
-                bail!(Rejected("频道中有文件或正在上传，不能删除"));
+                bail!(Rejected("频道不存在"));
             }
+            // Channel files keep their existing protection. Chat attachments and
+            // history are intentionally removed with an explicitly deleted channel.
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE channel=?1)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                bail!(Rejected("频道中有频道文件，不能删除"));
+            }
+            let attachments = tx
+                .prepare("SELECT id FROM attachments WHERE channel=?1 ORDER BY id")?
+                .query_map([&id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let attachment_count = attachments.len();
+            if attachment_count > 0 {
+                tx.execute("UPDATE attachments SET ready=-1 WHERE channel=?1", [&id])?;
+            }
+            let messages = tx.execute("DELETE FROM messages WHERE channel=?1", [&id])?;
             permissions::remove_channel(&tx, &id)?;
             if tx.execute("DELETE FROM channels WHERE id=?1", [&id])? != 1 {
                 bail!(Rejected("频道不存在"));
             }
             tx.execute("DELETE FROM folders WHERE channel=?1", [&id])?;
             audit(&tx, actor.audit_name(), "delete_channel", &id)?;
+            audit(
+                &tx,
+                actor.audit_name(),
+                "delete_channel_history",
+                &format!("{id} messages={messages} attachments={attachment_count}"),
+            )?;
             tx.commit()?;
-            Ok(())
+            Ok(attachments)
         })
         .await
     }

@@ -2,11 +2,12 @@ use crate::permissions::{AccessState, Capability::*};
 use crate::{
     config::Config,
     files::{self, Access, Direction, FileKind, FileLocation, Files},
-    identity,
+    history, identity,
     media::{OpusPacket, MAX_PACKET_AGE, TRACKS},
     protocol::{
-        Channel, ChannelKind, ChannelPasswordChange, Command, Event, ManagementCommand, Member,
-        ServerConfig, ServerInfo, ServerSettings, Snapshot, VERSION,
+        Channel, ChannelKind, ChannelPasswordChange, ChatSettings, Command, Event, FileEntry,
+        ManagementCommand, Member, ServerConfig, ServerInfo, ServerSettings, Snapshot, TextScope,
+        VERSION,
     },
     store::{AdminActor, Busy, Rejected, Store},
 };
@@ -195,6 +196,8 @@ pub struct App {
     pub(crate) management: crate::management::Operations,
     attempts: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     message_buckets: std::sync::Mutex<HashMap<String, MessageBucket>>,
+    pub(crate) chat: RwLock<ChatSettings>,
+    history_notify: tokio::sync::Notify,
     media: native::NativeUdp,
     pub shutdown: CancellationToken,
     pub dropped_media: AtomicU64,
@@ -257,7 +260,6 @@ impl Session {
 }
 impl App {
     pub async fn new(config: Config, store: Store) -> Result<Arc<Self>> {
-        let files = Files::open(&store).await?;
         let server_id = store.server_id().await?;
         let server = store.server_config().await?;
         let media = native::NativeUdp::bind(
@@ -265,7 +267,11 @@ impl App {
             config.media_public,
         )
         .await?;
+        // Temporary channels and their history are removed first; Files::open
+        // then resumes cleanup of every attachment marked `ready=-1`.
         store.cleanup_channels(None).await?;
+        let files = Files::open(&store).await?;
+        let chat = store.chat_settings().await?;
         let rooms = store
             .channels()
             .await?
@@ -290,6 +296,8 @@ impl App {
             management: crate::management::Operations::default(),
             attempts: std::sync::Mutex::new(HashMap::new()),
             message_buckets: std::sync::Mutex::new(HashMap::new()),
+            chat: RwLock::new(chat),
+            history_notify: tokio::sync::Notify::new(),
             media,
             shutdown: CancellationToken::new(),
             dropped_media: AtomicU64::new(0),
@@ -537,8 +545,91 @@ impl App {
         )?;
         Ok(self.store.complete_file(id, size, kind).await?)
     }
+    /// Commit an uploaded chat attachment (metadata + thumbnail) after checking
+    /// that the uploader is still attached to the channel with `AttachFiles`.
+    pub(crate) async fn finish_attachment(
+        &self,
+        access: &Access,
+        id: String,
+        size: u64,
+        spec: files::AnalyzedAttachment,
+    ) -> std::result::Result<FileEntry, files::Error> {
+        let hub = self.hub.lock().await;
+        if access.cancel.is_cancelled() {
+            return Err(files::denied());
+        }
+        checked_file_session(
+            &hub,
+            &access.token,
+            &access.channel,
+            Some(Direction::Attach),
+        )?;
+        Ok(self.store.complete_attachment(id, size, spec).await?)
+    }
+    /// One maintenance pass: first finish pending (`ready=-1`) attachment
+    /// deletions, then apply retention in bounded batches. Each batch commits a
+    /// short DB transaction and performs file I/O outside it, so chat, voice and
+    /// history reads are not blocked by a whole cleanup round.
+    pub async fn maintain_history(&self) -> Result<()> {
+        loop {
+            if self.shutdown.is_cancelled() {
+                return Ok(());
+            }
+            let ids = self
+                .store
+                .pending_attachment_ids(history::CLEANUP_BATCH)
+                .await?;
+            if ids.is_empty() {
+                break;
+            }
+            let mut failed = false;
+            for id in &ids {
+                if self.shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                if let Err(error) =
+                    files::purge_pending_attachment(&self.files, &self.store, id).await
+                {
+                    tracing::error!(%error, attachment = %short_id(id), "pending attachment cleanup failed; will retry");
+                    failed = true;
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        let settings = self.store.chat_settings().await?;
+        loop {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            let batch = self
+                .store
+                .cleanup_history_batch(
+                    history::now_ms_for_cleanup(),
+                    &settings,
+                    history::CLEANUP_BATCH,
+                )
+                .await?;
+            for id in &batch.pending {
+                if self.shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                if let Err(error) =
+                    files::purge_pending_attachment(&self.files, &self.store, id).await
+                {
+                    tracing::error!(%error, attachment = %short_id(id), "expired attachment cleanup failed; will retry");
+                }
+            }
+            if !batch.more {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
 }
-async fn cleanup_empty_channel(app: &App, hub: &mut Hub, channel: String) {
+async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) {
     if hub
         .sessions
         .values()
@@ -547,7 +638,24 @@ async fn cleanup_empty_channel(app: &App, hub: &mut Hub, channel: String) {
         return;
     }
     match app.store.cleanup_channels(Some(channel)).await {
-        Ok(deleted) => hub.rooms.retain(|room| !deleted.contains(&room.channel.id)),
+        Ok(deleted) => {
+            hub.rooms
+                .retain(|room| !deleted.channels.contains(&room.channel.id));
+            if !deleted.attachments.is_empty() {
+                let app = Arc::clone(app);
+                // File removal runs after the room is usable again, never while
+                // the caller holds the hub lock.
+                tokio::spawn(async move {
+                    for id in deleted.attachments {
+                        if let Err(error) =
+                            files::purge_pending_attachment(&app.files, &app.store, &id).await
+                        {
+                            tracing::error!(%error, attachment = %short_id(&id), "temporary channel attachment cleanup failed; will retry");
+                        }
+                    }
+                });
+            }
+        }
         Err(error) => tracing::error!(%error,"temporary channel cleanup failed"),
     }
 }
@@ -766,6 +874,7 @@ async fn publish_settings(app: &App, hub: &Hub) -> Result<()> {
         config: hub.server.clone(),
         limits: app.files.limits(),
         password_required: app.store.password_hash().await?.is_some(),
+        chat: app.chat.read().unwrap().clone(),
     };
     for target in hub
         .sessions
@@ -928,6 +1037,27 @@ pub fn spawn_stats_task(app: Arc<App>, interval: Duration) -> tokio::task::JoinH
         }
     })
 }
+/// Spawn the chat history maintenance task: an initial pass at startup, then
+/// every `interval` or immediately after a settings change. It exits when
+/// `app.shutdown` is cancelled; at most one round runs at a time.
+pub fn spawn_history_task(app: Arc<App>, interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = interval.max(Duration::from_millis(10));
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            if let Err(error) = app.maintain_history().await {
+                tracing::error!(%error, "chat history maintenance failed");
+            }
+            tokio::select! {
+                _ = app.shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+                _ = app.history_notify.notified() => {}
+            }
+        }
+    })
+}
 
 async fn upgrade(
     State(app): State<Arc<App>>,
@@ -1012,6 +1142,7 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
                 .await?
                 .is_some(),
             reconnect: true,
+            chat_history: true,
         },
     )
     .await?;
@@ -1555,6 +1686,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                 config: hub.server.clone(),
                 limits: app.files.limits(),
                 password_required: app.store.password_hash().await?.is_some(),
+                chat: app.chat.read().unwrap().clone(),
             };
             session.emit(Event::ServerSettings { request, settings });
         }
@@ -1596,13 +1728,15 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             notify(&hub);
         }
         Command::Text { text, scope, .. } => {
+            // Persist and broadcast while holding the hub lock so live event
+            // order matches durable `seq` order across concurrent senders.
             let hub = app.hub.lock().await;
             let own = session.member.read().unwrap().clone();
             if text.trim().is_empty() || text.len() > 4000 {
                 bail!("消息需 1–4000 字节");
             }
             match scope {
-                crate::protocol::TextScope::Server => {
+                TextScope::Server => {
                     // Server broadcasts require a Server-scoped grant. A channel
                     // administrator cannot gain this through channel membership.
                     if !session.access.read().unwrap().can(ServerText, None) {
@@ -1611,21 +1745,43 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                     if !app.allow_message(&own.uid) {
                         bail!("{MESSAGE_RATE_REJECTED}");
                     }
+                    let message = app
+                        .store
+                        .append_text_message(
+                            TextScope::Server,
+                            None,
+                            own.uid.clone(),
+                            own.nickname.clone(),
+                            text.clone(),
+                        )
+                        .await?;
                     for target in hub.sessions.values().filter(|s| !s.cancel.is_cancelled()) {
                         target.emit(Event::ServerText {
                             uid: own.uid.clone(),
                             nickname: own.nickname.clone(),
                             text: text.clone(),
+                            seq: Some(message.seq),
+                            created_at: Some(message.created_at),
                         });
                     }
                 }
-                crate::protocol::TextScope::Channel => {
+                TextScope::Channel => {
                     if !own.permissions.text {
                         bail!("没有发送频道消息的权限");
                     }
                     if !app.allow_message(&own.uid) {
                         bail!("{MESSAGE_RATE_REJECTED}");
                     }
+                    let message = app
+                        .store
+                        .append_text_message(
+                            TextScope::Channel,
+                            Some(own.channel.clone()),
+                            own.uid.clone(),
+                            own.nickname.clone(),
+                            text.clone(),
+                        )
+                        .await?;
                     for target in hub.sessions.values().filter(|s| {
                         !s.cancel.is_cancelled()
                             && s.member.read().unwrap().channel == own.channel
@@ -1636,6 +1792,8 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                             nickname: own.nickname.clone(),
                             channel: own.channel.clone(),
                             text: text.clone(),
+                            seq: Some(message.seq),
+                            created_at: Some(message.created_at),
                         });
                     }
                 }
@@ -1649,6 +1807,9 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             if text.len() > 4000 {
                 bail!("消息长度不能超过 4000 字节");
             }
+            // Persistence (`published=1` + message insert) and broadcast share the
+            // hub lock, so a failed DB write is never broadcast and live order
+            // matches history order.
             let hub = app.hub.lock().await;
             let own = session.member.read().unwrap().clone();
             if !own.permissions.text {
@@ -1660,23 +1821,99 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             if !app.allow_message(&own.uid) {
                 bail!("{MESSAGE_RATE_REJECTED}");
             }
-            let file = app
+            let message = app
                 .store
-                .publish_attachment(own.channel.clone(), own.uid.clone(), file)
+                .append_attachment_message(
+                    own.channel.clone(),
+                    own.uid.clone(),
+                    own.nickname.clone(),
+                    file,
+                    text,
+                )
                 .await?
                 .context("附件不存在、尚未上传完成、不属于你或已发布")?;
+            let attachment = message.attachment.context("附件元数据缺失")?;
             let event = Event::Attachment {
                 uid: own.uid,
                 nickname: own.nickname,
                 channel: own.channel.clone(),
-                file,
-                text,
+                file: attachment,
+                text: message.text,
+                seq: Some(message.seq),
+                created_at: Some(message.created_at),
             };
             for target in hub.sessions.values().filter(|s| {
                 s.member.read().unwrap().channel == own.channel && s.can(ReadMessages, &own.channel)
             }) {
                 target.emit(event.clone());
             }
+        }
+        Command::History {
+            request,
+            scope,
+            before,
+            limit,
+        } => {
+            let own = session.member.read().unwrap().clone();
+            let limit = match limit {
+                None => history::HISTORY_PAGE_DEFAULT,
+                Some(value) if (1..=history::HISTORY_PAGE_MAX as u16).contains(&value) => {
+                    usize::from(value)
+                }
+                Some(_) => bail!("历史条数需在 1–100"),
+            };
+            let (db_channel, event_channel) = match scope {
+                TextScope::Server => (None, None),
+                TextScope::Channel => {
+                    if !session.can(ReadMessages, &own.channel) {
+                        bail!("没有读取此频道消息的权限");
+                    }
+                    (Some(own.channel.clone()), Some(own.channel.clone()))
+                }
+            };
+            let before = before
+                .as_deref()
+                .map(|raw| history::decode_history_cursor(raw, scope, db_channel.as_deref()))
+                .transpose()?;
+            let candidates = app
+                .store
+                .history_messages(scope, db_channel.clone(), before, limit + 1)
+                .await?;
+            let candidate_count = candidates.len();
+            let mut messages = Vec::new();
+            let mut bytes = 2usize;
+            for message in candidates {
+                let len = serde_json::to_vec(&message)?.len();
+                let extra = len + usize::from(!messages.is_empty());
+                if !messages.is_empty() && bytes + extra > history::HISTORY_PAGE_BYTES {
+                    break;
+                }
+                bytes += extra;
+                messages.push(message);
+                if messages.len() == limit {
+                    break;
+                }
+            }
+            let has_more = messages.len() < candidate_count;
+            let next = if has_more {
+                messages.last().map(|message| {
+                    history::encode_history_cursor(
+                        scope,
+                        db_channel.as_deref(),
+                        message.created_at,
+                        message.seq,
+                    )
+                })
+            } else {
+                None
+            };
+            session.emit(Event::History {
+                request,
+                scope,
+                channel: event_channel,
+                messages,
+                next,
+            });
         }
         Command::VoiceStop { .. } => {
             session.stop_voice().await;
@@ -1910,6 +2147,18 @@ async fn apply_management(
             app.files.configure(limits);
             publish_settings(app, &hub).await?;
         }
+        ManagementCommand::ChatSettings { settings } => {
+            let hub = app.hub.lock().await;
+            app.store
+                .save_chat_settings(actor, settings.clone())
+                .await?;
+            *app.chat.write().unwrap() = settings;
+            publish_settings(app, &hub).await?;
+            // Apply a tightened retention policy immediately instead of waiting
+            // for the next periodic tick.
+            app.history_notify.notify_one();
+            notify(&hub);
+        }
         ManagementCommand::Channel { id, name, kind } => {
             let mut hub = app.hub.lock().await;
             app.store.channel(actor, id, name, kind).await?;
@@ -1977,7 +2226,8 @@ async fn apply_management(
                 .collect();
             // Administrative returns retain the authenticated Server session. The
             // default password is for admission; destination permissions still apply.
-            app.store
+            let pending_attachments = app
+                .store
                 .delete_channel(
                     actor,
                     id.clone(),
@@ -2009,6 +2259,22 @@ async fn apply_management(
                 target.emit(Event::Notice {
                     message: "所在频道已删除，已返回默认频道".into(),
                 });
+            }
+            // Message attachment objects are removed after the room and occupants
+            // are consistent. A failed deletion keeps `ready=-1` for the history
+            // task / next startup to retry.
+            drop(hub);
+            let mut cleanup_failed = false;
+            for attachment in pending_attachments {
+                if let Err(error) =
+                    files::purge_pending_attachment(&app.files, &app.store, &attachment).await
+                {
+                    tracing::error!(%error, attachment = %short_id(&attachment), "deleted channel attachment cleanup failed; will retry");
+                    cleanup_failed = true;
+                }
+            }
+            if cleanup_failed {
+                app.history_notify.notify_one();
             }
         }
         ManagementCommand::Kick { uid, ban, .. } => {
@@ -2051,7 +2317,7 @@ fn check_join(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
     Ok(())
 }
 async fn remove_member(
-    app: &App,
+    app: &Arc<App>,
     actor: AdminActor,
     uid: String,
     source: String,
