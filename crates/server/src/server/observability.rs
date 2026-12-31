@@ -9,16 +9,16 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Instant;
 
-/// Keep only the /16 network prefix and the port of a client address.
+/// Keep only the network prefix of a client address; never the source port.
 pub(super) fn redact_addr(addr: SocketAddr) -> String {
     match addr {
         SocketAddr::V4(v4) => {
             let octets = v4.ip().octets();
-            format!("{}.{}.*.*:{}", octets[0], octets[1], v4.port())
+            format!("{}.{}.*.*", octets[0], octets[1])
         }
         SocketAddr::V6(v6) => {
             let segments = v6.ip().segments();
-            format!("[{:x}:{:x}::/32]:{}", segments[0], segments[1], v6.port())
+            format!("[{:x}:{:x}::/32]", segments[0], segments[1])
         }
     }
 }
@@ -305,13 +305,15 @@ mod tests {
     use std::io::ErrorKind;
 
     #[test]
-    fn peer_addresses_are_redacted_to_prefix_and_port() {
+    fn peer_addresses_are_redacted_to_prefix_without_port() {
         let v4: SocketAddr = "203.0.113.7:51234".parse().unwrap();
-        assert_eq!(redact_addr(v4), "203.0.*.*:51234");
+        assert_eq!(redact_addr(v4), "203.0.*.*");
         let v6: SocketAddr = "[2001:db8:1234:5678::1]:443".parse().unwrap();
         let redacted = redact_addr(v6);
-        assert_eq!(redacted, "[2001:db8::/32]:443");
+        assert_eq!(redacted, "[2001:db8::/32]");
         assert!(!redacted.contains("1234"));
+        assert!(!redacted.contains("443"));
+        assert!(!redact_addr(v4).contains("51234"));
     }
 
     #[test]

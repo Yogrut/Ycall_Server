@@ -214,6 +214,56 @@ const ADMIN: &str = "server-administrators";
 const SERVER_GUEST: &str = "server-guests";
 const CHANNEL_GUEST: &str = "channel-guests";
 const BASIC: &[Capability] = &[ViewChannel, Subscribe, JoinVoice, ReadMessages, ListFiles];
+
+/// v18 narrows the built-in default guest group to the voice/read baseline.
+/// Only the exact historical default set (`BASIC + Download + Text`) is
+/// changed; custom groups, other groups and administrators are untouched.
+/// Returns whether a change was made. The caller runs this inside the v18
+/// transaction, so a failure rolls back both the permission and audit write.
+pub(crate) fn migrate_guest_defaults(db: &Connection) -> Result<bool> {
+    let encoded: Option<String> = db
+        .query_row(
+            "SELECT capabilities FROM permission_groups WHERE id=?1",
+            [SERVER_GUEST],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(encoded) = encoded else {
+        return Ok(false);
+    };
+    // Unknown/retired capabilities or malformed JSON are "custom": leave them
+    // exactly as stored instead of widening or losing data.
+    let Ok(raw) = serde_json::from_str::<Vec<String>>(&encoded) else {
+        return Ok(false);
+    };
+    const OLD_DEFAULT: [&str; 7] = [
+        "view_channel",
+        "subscribe",
+        "join_voice",
+        "read_messages",
+        "list_files",
+        "download",
+        "text",
+    ];
+    let unique: BTreeSet<&str> = raw.iter().map(String::as_str).collect();
+    if raw.len() != OLD_DEFAULT.len()
+        || unique.len() != OLD_DEFAULT.len()
+        || !unique.iter().all(|cap| OLD_DEFAULT.contains(cap))
+    {
+        return Ok(false);
+    }
+    let baseline = serde_json::to_string(&BASIC)?;
+    if baseline == encoded {
+        return Ok(false);
+    }
+    db.execute(
+        "UPDATE permission_groups SET capabilities=?1 WHERE id=?2",
+        params![baseline, SERVER_GUEST],
+    )?;
+    crate::store::audit(db, "migration", "guest_default_permissions", SERVER_GUEST)?;
+    Ok(true)
+}
+
 pub(crate) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS permission_groups(
         id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind IN ('server','channel')),name TEXT NOT NULL,
@@ -1225,6 +1275,12 @@ mod tests {
         let old_uid = existing.clone();
         store.call(move |db| {
             db.execute("UPDATE identities SET speak=1,text=1,upload=1,download=1,delete_files=1 WHERE uid=?1", [&old_uid])?;
+            // Recreate the pre-v16 guest row so v16 adds Text and v18 can
+            // exercise its standard-default downgrade again.
+            db.execute(
+                "UPDATE permission_groups SET capabilities=?1 WHERE id='server-guests'",
+                [r#"["view_channel","subscribe","join_voice","read_messages","list_files","download"]"#],
+            )?;
             db.execute_batch("ALTER TABLE channels DROP COLUMN audio_bitrate")?;
             db.pragma_update(None, "user_version", 13)?;
             Ok(())
@@ -1248,14 +1304,17 @@ mod tests {
             .is_none());
         let newcomer = identity(&store).await;
         let old_access = store.access(existing.clone()).await.unwrap();
-        // Text now comes from the default server-guests group, not the retired
-        // direct bits; Upload/DeleteFiles remain direct-grant-only and inert.
-        assert!(old_access.can(Text, Some("lobby")));
+        // Retired direct grants remain inert. The v18 guest baseline grants
+        // voice/read/list access only, so Text/Download are no longer inherited.
+        assert!(!old_access.can(Text, Some("lobby")));
+        assert!(!old_access.can(Download, Some("lobby")));
         assert!(!old_access.can(Upload, Some("lobby")));
         assert!(!old_access.can(DeleteFiles, Some("lobby")));
         let access = store.access(newcomer.clone()).await.unwrap();
-        assert!(access.can(Speak, Some("lobby")) && access.can(Download, Some("lobby")));
-        assert!(access.can(Text, Some("lobby")) && !access.can(Upload, Some("lobby")));
+        assert!(access.can(Speak, Some("lobby")));
+        assert!(access.can(ViewChannel, Some("lobby")));
+        assert!(!access.can(Download, Some("lobby")) && !access.can(Text, Some("lobby")));
+        assert!(!access.can(Upload, Some("lobby")) && !access.can(AttachFiles, Some("lobby")));
         assert!(access.sources.iter().all(|s| s.id != "direct"));
         store
             .save_group(
@@ -1443,12 +1502,12 @@ mod tests {
             .assign_server_groups(f.administrator(), f.a.clone(), vec![])
             .await
             .unwrap();
-        assert!(f
-            .store
-            .access(f.a.clone())
-            .await
-            .unwrap()
-            .can(Download, Some("lobby")));
+        let fallback = f.store.access(f.a.clone()).await.unwrap();
+        assert!(fallback.can(ViewChannel, Some("lobby")) && fallback.can(Speak, Some("lobby")));
+        assert!(
+            !fallback.can(Download, Some("lobby")) && !fallback.can(Text, Some("lobby")),
+            "the v18 guest fallback is the voice/read baseline only"
+        );
         f.store
             .appoint_admin(f.administrator(), f.a.clone(), true)
             .await
@@ -1613,7 +1672,7 @@ mod tests {
         assert_eq!(member.default_group, CHANNEL_GUEST);
         let access = store.access(uid.clone()).await.unwrap();
         for cap in ALL {
-            let expected = BASIC.contains(cap) || matches!(cap, Speak | Download | Text);
+            let expected = BASIC.contains(cap) || matches!(cap, Speak);
             assert_eq!(access.can(*cap, Some("lobby")), expected, "{cap:?}");
         }
         assert!(!access.admin);
@@ -1787,7 +1846,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            17
+            18
         );
     }
     #[tokio::test]
@@ -2041,8 +2100,6 @@ mod tests {
                 "join_voice",
                 "read_messages",
                 "list_files",
-                "download",
-                "text"
             ])
         );
         assert_eq!(after_raw[CHANNEL_GUEST], expected(&["speak"]));
@@ -2114,22 +2171,31 @@ mod tests {
 
         let text_index = ALL.iter().position(|cap| *cap == Text).unwrap();
         let attach_index = ALL.iter().position(|cap| *cap == AttachFiles).unwrap();
+        let download_index = ALL.iter().position(|cap| *cap == Download).unwrap();
         for (name, uid, before) in &before_states {
             let after = store.access(uid.clone()).await.unwrap();
             let before_vec = matrix(before);
             let after_vec = matrix(&after);
+            let intentional_guest_loss =
+                |index: usize| name == "guest" && (index == download_index || index == text_index);
             assert!(
                 before_vec
                     .iter()
                     .zip(&after_vec)
-                    .all(|(before, after)| !*before || *after),
+                    .enumerate()
+                    .all(|(index, (before, after))| !*before
+                        || *after
+                        || intentional_guest_loss(index)),
                 "{name} lost a capability"
             );
             let mut wanted = before_vec.clone();
             match name.as_str() {
                 "guest" => {
                     assert!(!before_vec[text_index] && !before_vec[attach_index]);
-                    wanted[text_index] = true;
+                    // v18 intentionally narrows the standard guest group to
+                    // the voice/read baseline: Download and Text are removed.
+                    wanted[download_index] = false;
+                    wanted[text_index] = false;
                 }
                 "server_text_user" | "channel_text_user" => {
                     assert!(before_vec[text_index] && !before_vec[attach_index]);
@@ -2149,7 +2215,7 @@ mod tests {
             assert_eq!(effective.attach_files, after_vec[attach_index], "{name}");
             assert_eq!(effective.text, after_vec[text_index], "{name}");
             if name == "guest" {
-                assert!(effective.text && !effective.attach_files);
+                assert!(!effective.text && !effective.attach_files && !effective.download);
             }
             if name == "no_text_user" {
                 assert!(!effective.text && !effective.attach_files);
@@ -2167,7 +2233,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            17
+            18
         );
         assert_eq!(raw_groups(&db), after_raw);
         drop(db);

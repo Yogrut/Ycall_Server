@@ -184,6 +184,10 @@ async fn main() -> Result<()> {
     // startup, then every 30 minutes or immediately after a settings change.
     let history_task =
         ycall_server::server::spawn_history_task(app.clone(), std::time::Duration::from_secs(1800));
+    // Recompute quota metadata from SQLite every five minutes (or retry the
+    // startup physical calibration if it failed). Live reservations are kept.
+    let quota_task =
+        ycall_server::hardening::spawn_quota_task(app.clone(), std::time::Duration::from_secs(300));
     let token = app.shutdown.clone();
     services.spawn(
         axum::serve(
@@ -236,6 +240,7 @@ async fn main() -> Result<()> {
         let _ = task.await;
     }
     let _ = history_task.await;
+    let _ = quota_task.await;
     if let Some(result) = first {
         result??;
     }

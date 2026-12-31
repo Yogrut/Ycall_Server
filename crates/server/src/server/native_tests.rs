@@ -893,7 +893,7 @@ async fn native_roams_only_for_authenticated_newer_packets_and_limits_updates() 
         "missing voice_roam log: {captured}"
     );
     assert!(
-        captured.contains("old_peer=127.0.*.*:") && captured.contains("new_peer=127.0.*.*:"),
+        captured.contains("old_peer=127.0.*.*") && captured.contains("new_peer=127.0.*.*"),
         "roam peers must be redacted: {captured}"
     );
     assert!(

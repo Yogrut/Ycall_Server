@@ -190,6 +190,84 @@ pub struct ServerSettings {
     pub password_required: bool,
     #[serde(default)]
     pub chat: ChatSettings,
+    #[serde(default)]
+    pub hardening: HardeningSettings,
+    #[serde(default)]
+    pub usage: StorageUsage,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaSettings {
+    /// Zero disables the total storage quota.
+    #[ts(type = "number")]
+    pub max_total_bytes: u64,
+    /// Zero disables the disk free-space guard.
+    #[ts(type = "number")]
+    pub min_free_bytes: u64,
+}
+impl Default for QuotaSettings {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: 2 * 1024 * 1024 * 1024,
+            min_free_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TransferSettings {
+    /// Zero disables the per-user simultaneous transfer limit.
+    pub max_per_user: u32,
+    /// Zero disables the absolute transfer duration limit.
+    #[ts(type = "number")]
+    pub max_duration_seconds: u64,
+}
+impl Default for TransferSettings {
+    fn default() -> Self {
+        Self {
+            max_per_user: 2,
+            max_duration_seconds: 30 * 60,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRateSettings {
+    pub burst: u32,
+    pub per_second: u32,
+}
+impl Default for MessageRateSettings {
+    fn default() -> Self {
+        Self {
+            burst: 5,
+            per_second: 2,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HardeningSettings {
+    pub quota: QuotaSettings,
+    pub transfers: TransferSettings,
+    pub message_rate: MessageRateSettings,
+}
+/// Read-only quota snapshot exposed to administrators in `ServerSettings`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
+pub struct StorageUsage {
+    #[ts(type = "number")]
+    pub used_bytes: u64,
+    #[ts(type = "number")]
+    pub reserved_bytes: u64,
+    #[ts(type = "number")]
+    pub channel_files_bytes: u64,
+    #[ts(type = "number")]
+    pub attachments_bytes: u64,
+    #[ts(type = "number")]
+    pub thumbnails_bytes: u64,
+    #[ts(type = "number")]
+    pub unreferenced_bytes: u64,
+    #[ts(type = "number | null")]
+    pub disk_free_bytes: Option<u64>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -386,6 +464,9 @@ pub enum ManagementCommand {
     },
     ChatSettings {
         settings: ChatSettings,
+    },
+    HardeningSettings {
+        settings: HardeningSettings,
     },
     Channel {
         id: Option<String>,
@@ -620,5 +701,7 @@ pub fn export(output: &std::path::Path) -> Result<(), ts_rs::ExportError> {
     FileLimits::export_all(&config)?;
     FileEntry::export_all(&config)?;
     ChatSettings::export_all(&config)?;
+    HardeningSettings::export_all(&config)?;
+    StorageUsage::export_all(&config)?;
     Event::export_all(&config)
 }

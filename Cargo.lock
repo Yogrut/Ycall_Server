@@ -2476,6 +2476,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "image",
+ "libc",
  "p256",
  "rand 0.8.8",
  "rcgen",
@@ -2499,6 +2500,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "uuid",
+ "windows-sys 0.61.2",
  "x509-parser",
  "zeroize",
 ]

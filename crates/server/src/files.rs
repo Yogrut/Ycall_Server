@@ -1,8 +1,13 @@
 use crate::{
+    hardening::{
+        error_category, Quota, QuotaError, QuotaReservation, GLOBAL_DOWNLOAD_TICKETS,
+        GLOBAL_TRANSFERS, MAX_ATTACHMENTS_PER_CHANNEL, MAX_CHANNEL_FILES_PER_CHANNEL,
+        MAX_DOWNLOAD_TICKETS_PER_USER, MAX_PENDING_ATTACHMENTS_PER_USER,
+    },
     history::attachment_kind_from_sql,
     protocol::{AttachmentKind, FileEntry, FileLimits, ThumbnailInfo},
     server::App,
-    store::{is_storage_full, Busy, Rejected, StorageFull, Store},
+    store::{is_storage_full, Busy, LimitReached, Rejected, StorageFull, Store},
 };
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -14,15 +19,20 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
+use futures::FutureExt;
 use futures::StreamExt;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::json;
+use std::panic::AssertUnwindSafe;
 use std::{
     collections::{HashMap, HashSet},
     io::{BufReader, Read},
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::Duration,
 };
 use tokio::{
@@ -33,7 +43,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 
-const TRANSFERS: usize = 4;
 const CHUNK: usize = 16 * 1024;
 const THUMBNAIL_EDGE: u32 = 512;
 const THUMBNAIL_JPEG_QUALITY: u8 = 80;
@@ -95,6 +104,7 @@ struct Directory {
 pub(crate) struct Access {
     pub token: String,
     pub channel: String,
+    pub uid: String,
     pub cancel: CancellationToken,
 }
 pub struct Files {
@@ -105,6 +115,7 @@ pub struct Files {
     upload: Pacer,
     download: Pacer,
     tickets: Mutex<HashMap<String, Ticket>>,
+    ticket_ttl_ms: AtomicU64,
     objects: Mutex<HashMap<String, CancellationToken>>,
 }
 struct Ticket {
@@ -152,6 +163,11 @@ impl IntoResponse for Error {
         (self.0, Json(json!({"message":self.1}))).into_response()
     }
 }
+impl Error {
+    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
+        Self(status, message)
+    }
+}
 impl From<anyhow::Error> for Error {
     fn from(error: anyhow::Error) -> Self {
         if error.downcast_ref::<Busy>().is_some() {
@@ -159,6 +175,12 @@ impl From<anyhow::Error> for Error {
         }
         if let Some(full) = error.downcast_ref::<StorageFull>() {
             return Self(StatusCode::INSUFFICIENT_STORAGE, full.0);
+        }
+        if let Some(quota) = error.downcast_ref::<QuotaError>() {
+            return Self(quota.status(), quota.message());
+        }
+        if let Some(limit) = error.downcast_ref::<LimitReached>() {
+            return Self(StatusCode::CONFLICT, limit.0);
         }
         if is_storage_full(&error) {
             return Self(
@@ -174,6 +196,11 @@ impl From<anyhow::Error> for Error {
             StatusCode::INTERNAL_SERVER_ERROR,
             "文件操作失败，请检查服务端存储",
         )
+    }
+}
+impl From<QuotaError> for Error {
+    fn from(error: QuotaError) -> Self {
+        Self(error.status(), error.message())
     }
 }
 
@@ -249,7 +276,7 @@ impl Files {
                     continue;
                 }
                 uuid::Uuid::parse_str(&id).context("文件索引 ID 损坏")?;
-                match remove_object(root.join(&id)).await {
+                match remove_upload_files(&root, &id).await {
                     Ok(()) => {
                         store
                             .discard_file(
@@ -273,6 +300,43 @@ impl Files {
                 break;
             }
         }
+        // No upload can be active before the listener starts, so any remaining
+        // `.part` object is a stale partial. Remove it best-effort; a failed
+        // removal is still counted as unreferenced bytes by startup calibration.
+        let partial_root = root.clone();
+        match tokio::task::spawn_blocking(move || {
+            let mut removed = 0usize;
+            for entry in std::fs::read_dir(&partial_root)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_string_lossy().ends_with(".part")
+                    && entry.file_type()?.is_file()
+                    && std::fs::remove_file(entry.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+            Ok::<usize, std::io::Error>(removed)
+        })
+        .await
+        {
+            Ok(Ok(removed)) if removed > 0 => {
+                tracing::info!(partials = removed, "startup upload partials removed");
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = %error_category(&anyhow::Error::from(error)),
+                    "startup upload partial cleanup incomplete"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error_category(&anyhow::Error::from(error)),
+                    "startup upload partial cleanup failed"
+                );
+            }
+            _ => {}
+        }
         // Defensive repair: a message must never point at a missing/unpublished
         // attachment, and no thumbnail may outlive its attachment.
         crate::history::repair_history_references(store).await?;
@@ -280,11 +344,12 @@ impl Files {
         Ok(Self {
             root,
             lock: Mutex::new(Some(lock)),
-            operations: Arc::new(Semaphore::new(TRANSFERS)),
+            operations: Arc::new(Semaphore::new(GLOBAL_TRANSFERS)),
             upload: Pacer::new(limits.upload_bps),
             download: Pacer::new(limits.download_bps),
             limits: RwLock::new(limits),
             tickets: Mutex::new(HashMap::new()),
+            ticket_ttl_ms: AtomicU64::new(30_000),
             objects: Mutex::new(HashMap::new()),
         })
     }
@@ -300,7 +365,29 @@ impl Files {
         *self.limits.write().unwrap() = limits;
     }
     pub(crate) fn idle(&self) -> bool {
-        self.operations.available_permits() == TRANSFERS
+        self.operations.available_permits() == GLOBAL_TRANSFERS
+    }
+    /// Drop expired or revoked download tickets. Counts are derived from this
+    /// live map, so sweeping is also the RAII-equivalent release for ticket
+    /// capacity (plus removal on consumption and invalidation on deletion).
+    pub(crate) fn sweep_tickets(&self) -> usize {
+        let now = std::time::Instant::now();
+        let mut tickets = self
+            .tickets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let before = tickets.len();
+        tickets.retain(|_, ticket| ticket.expires > now && !ticket.access.cancel.is_cancelled());
+        before.saturating_sub(tickets.len())
+    }
+    /// Test-only hook: shorten the fixed 30 s one-use download ticket TTL.
+    #[doc(hidden)]
+    pub fn set_ticket_ttl_for_test(&self, duration: Duration) {
+        self.ticket_ttl_ms
+            .store(duration.as_millis() as u64, Ordering::Relaxed);
+    }
+    fn ticket_ttl(&self) -> Duration {
+        Duration::from_millis(self.ticket_ttl_ms.load(Ordering::Relaxed))
     }
     pub(crate) fn close(&self) {
         self.tickets.lock().unwrap().clear();
@@ -329,7 +416,7 @@ impl Files {
             .operations
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "文件传输繁忙，请稍后重试"))?;
+            .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS, "文件传输繁忙，请稍后重试"))?;
         if app.shutdown.is_cancelled() {
             return Err(shutting_down());
         }
@@ -342,6 +429,11 @@ async fn remove_object(path: PathBuf) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+async fn remove_upload_files(root: &std::path::Path, id: &str) -> Result<()> {
+    remove_object(root.join(id)).await?;
+    remove_object(root.join(format!("{id}.part"))).await?;
+    Ok(())
 }
 fn name(value: &str) -> Api<()> {
     if value.trim().is_empty()
@@ -441,13 +533,55 @@ impl Store {
     ) -> Result<bool> {
         self.call(move |db| {
             let FileLocation { name, directory } = location;
-            Ok(if kind == FileKind::Attachment {
-                db.execute("INSERT INTO attachments(id,channel,name,owner) VALUES(?1,?2,?3,?4)", params![id,channel,name,owner])? == 1
+            let tx = db.transaction()?;
+            let inserted = if kind == FileKind::Attachment {
+                let channel_count: usize = tx.query_row(
+                    "SELECT COUNT(*) FROM attachments WHERE channel=?1",
+                    [&channel],
+                    |r| r.get(0),
+                )?;
+                if channel_count >= MAX_ATTACHMENTS_PER_CHANNEL {
+                    bail!(LimitReached("此频道附件数量已达上限，请稍后重试"));
+                }
+                // Every unpublished row counts, including ready=0 uploads and
+                // durable pending-cleanup markers, so concurrent uploads cannot
+                // race past the per-user pending cap.
+                let pending_count: usize = tx.query_row(
+                    "SELECT COUNT(*) FROM attachments WHERE owner=?1 AND published=0",
+                    [&owner],
+                    |r| r.get(0),
+                )?;
+                if pending_count >= MAX_PENDING_ATTACHMENTS_PER_USER {
+                    bail!(LimitReached("待发布附件数量已达上限，请先发布已有附件"));
+                }
+                tx.execute(
+                    "INSERT INTO attachments(id,channel,name,owner) VALUES(?1,?2,?3,?4)",
+                    params![id, channel, name, owner],
+                )? == 1
             } else {
-                require_directory(db, &channel, &directory)?;
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE channel=?1 AND path=?2)",params![channel,child_directory(&directory,&name)],|r|r.get::<_,bool>(0))? { return Ok(false); }
-                db.execute("INSERT INTO files(id,channel,directory,name) VALUES(?1,?2,?3,?4) ON CONFLICT(channel,directory,name) DO NOTHING", params![id,channel,directory,name])? == 1
-            })
+                require_directory(&tx, &channel, &directory)?;
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM folders WHERE channel=?1 AND path=?2)",
+                    params![channel, child_directory(&directory, &name)],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Ok(false);
+                }
+                let channel_count: usize = tx.query_row(
+                    "SELECT COUNT(*) FROM files WHERE channel=?1",
+                    [&channel],
+                    |r| r.get(0),
+                )?;
+                if channel_count >= MAX_CHANNEL_FILES_PER_CHANNEL {
+                    bail!(LimitReached("此频道文件数量已达上限，请清理后重试"));
+                }
+                tx.execute(
+                    "INSERT INTO files(id,channel,directory,name) VALUES(?1,?2,?3,?4) ON CONFLICT(channel,directory,name) DO NOTHING",
+                    params![id, channel, directory, name],
+                )? == 1
+            };
+            tx.commit()?;
+            Ok(inserted)
         }).await
     }
     pub(crate) async fn rename_file(
@@ -510,20 +644,37 @@ impl Store {
         })
         .await
     }
-    pub(crate) async fn discard_file(&self, id: String, kind: FileKind) -> Result<()> {
+    pub(crate) async fn discard_file(&self, id: String, kind: FileKind) -> Result<Discarded> {
         self.call(move |db| {
             match kind {
                 FileKind::Channel => {
-                    db.execute("DELETE FROM files WHERE id=?1 AND ready<=0", [id])?;
+                    let tx = db.transaction()?;
+                    let object_bytes: Option<u64> = tx
+                        .query_row(
+                            "SELECT size FROM files WHERE id=?1 AND ready<=0",
+                            [&id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    tx.execute("DELETE FROM files WHERE id=?1 AND ready<=0", [&id])?;
+                    tx.commit()?;
+                    Ok(Discarded {
+                        object_bytes: object_bytes.unwrap_or(0),
+                        thumbnail_bytes: 0,
+                    })
                 }
                 FileKind::Attachment => {
                     let tx = db.transaction()?;
-                    let pending: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1 AND ready<=0)",
-                        [&id],
-                        |r| r.get(0),
-                    )?;
-                    if pending {
+                    let pending: Option<(u64, i64)> = tx
+                        .query_row(
+                            "SELECT a.size,
+                                    COALESCE((SELECT length(bytes) FROM attachment_thumbnails WHERE attachment_id=a.id),0)
+                             FROM attachments a WHERE a.id=?1 AND a.ready<=0",
+                            [&id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if pending.is_some() {
                         tx.execute(
                             "DELETE FROM attachment_thumbnails WHERE attachment_id=?1",
                             [&id],
@@ -534,9 +685,13 @@ impl Store {
                         tx.execute("DELETE FROM attachments WHERE id=?1 AND ready<=0", [&id])?;
                     }
                     tx.commit()?;
+                    let (object_bytes, thumbnail_bytes) = pending.unwrap_or((0, 0));
+                    Ok(Discarded {
+                        object_bytes,
+                        thumbnail_bytes: u64::try_from(thumbnail_bytes).unwrap_or(0),
+                    })
                 }
             }
-            Ok(())
         })
         .await
     }
@@ -731,6 +886,12 @@ pub(crate) struct ThumbnailBlob {
     pub(crate) height: u32,
     pub(crate) bytes: Vec<u8>,
 }
+/// Bytes belonging to rows removed by `discard_file`, used to release quota
+/// only after the database transaction and object removal both succeeded.
+pub(crate) struct Discarded {
+    pub object_bytes: u64,
+    pub thumbnail_bytes: u64,
+}
 
 /// Result of server-side content inspection for a finished upload.
 pub(crate) struct AnalyzedAttachment {
@@ -745,16 +906,24 @@ pub(crate) struct AnalyzedAttachment {
 /// message was already deleted in the same transaction that set `ready=-1`, so
 /// any failure here leaves a durable, retryable marker and never an orphan file
 /// that the database forgot about. Existing downloads/tickets are invalidated.
-pub(crate) async fn purge_pending_attachment(files: &Files, store: &Store, id: &str) -> Result<()> {
+pub(crate) async fn purge_pending_attachment(
+    files: &Files,
+    store: &Store,
+    quota: &Arc<Quota>,
+    id: &str,
+) -> Result<()> {
     uuid::Uuid::parse_str(id).context("附件索引 ID 损坏")?;
     files.invalidate(id);
+    // Serialize row/object deletion and quota release with reconciliation.
+    let _op = quota.begin_op().await;
     let mut last_error = None;
     for attempt in 0..5 {
-        match remove_object(files.root.join(id)).await {
+        match remove_upload_files(&files.root, id).await {
             Ok(()) => {
-                store
+                let discarded = store
                     .discard_file(id.to_owned(), FileKind::Attachment)
                     .await?;
+                quota.release_attachment(discarded.object_bytes, discarded.thumbnail_bytes);
                 return Ok(());
             }
             Err(error) => {
@@ -919,6 +1088,7 @@ async fn delete_file(
     tokio::spawn(async move {
         let _permit = permit;
         app.begin_file_delete(&access, id.clone()).await?;
+        let _op = app.quota.begin_op().await;
         for attempt in 0..5 {
             match remove_object(app.files.root.join(&id)).await {
                 Ok(()) => break,
@@ -935,9 +1105,12 @@ async fn delete_file(
                 Err(error) => return Err(Error::from(error)),
             }
         }
-        app.store
+        let discarded = app
+            .store
             .discard_file(id.clone(), FileKind::Channel)
             .await?;
+        app.quota.release_channel_file(discarded.object_bytes);
+        drop(_op);
         app.file_deleted(&channel, id).await;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -996,6 +1169,7 @@ async fn upload_with(
     let mut access = access(&app, &headers, &channel, Some(kind.upload_direction())).await?;
     access.cancel = access.cancel.child_token();
     let _cancel_on_disconnect = access.cancel.clone().drop_guard();
+    let transfer = app.acquire_transfer(&access.uid)?;
     let permit = app.files.reserve(&app)?;
     let max = if kind == FileKind::Attachment {
         app.chat.read().unwrap().attachment_max_bytes
@@ -1017,12 +1191,60 @@ async fn upload_with(
     // The worker owns reservation, file and cleanup even if the HTTP handler drops.
     tokio::spawn(async move {
         let _permit = permit;
+        let _transfer = transfer;
         upload_owned(app, access, location, body, length, max, kind)
             .await
             .map(Json)
     })
     .await
     .map_err(|e| Error::from(anyhow::Error::from(e)))?
+}
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+fn too_long(kind: FileKind) -> Error {
+    match kind {
+        FileKind::Attachment => Error(StatusCode::REQUEST_TIMEOUT, "附件上传时间过长，已取消"),
+        FileKind::Channel => Error(StatusCode::REQUEST_TIMEOUT, "文件上传时间过长，已取消"),
+    }
+}
+fn upload_cleanup_error() -> Error {
+    Error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "上传已中止，但临时文件清理未完成，请稍后重试",
+    )
+}
+async fn cleanup_failed_upload(
+    app: &Arc<App>,
+    id: &str,
+    kind: FileKind,
+    reservation: &mut QuotaReservation,
+) -> bool {
+    app.files.invalidate(id);
+    let cleanup = async {
+        remove_upload_files(&app.files.root, id).await?;
+        app.store.discard_file(id.to_owned(), kind).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    match cleanup {
+        Ok(()) => true,
+        Err(error) => {
+            // The partial object or `ready=0` row may still exist. Keep the
+            // reservation counted until startup calibration or retry.
+            reservation.hold();
+            let short: String = id.chars().take(8).collect();
+            tracing::error!(
+                object = %short,
+                error = %error_category(&error),
+                "upload cleanup failed; reservation retained"
+            );
+            false
+        }
+    }
 }
 async fn upload_owned(
     app: Arc<App>,
@@ -1034,93 +1256,166 @@ async fn upload_owned(
     kind: FileKind,
 ) -> Api<FileEntry> {
     let id = uuid::Uuid::new_v4().to_string();
+    let settings = app.hardening.read().unwrap().clone();
+    let declared = length.unwrap_or(max);
+    let mut reservation = app
+        .quota
+        .reserve(&settings, declared)
+        .await
+        .map_err(Error::from)?;
     if !app
         .reserve_file(&access, id.clone(), location.clone(), kind)
         .await?
     {
+        // The guard releases the reservation on drop.
         return Err(Error(
             StatusCode::CONFLICT,
             "同名文件已存在或正在上传，不会覆盖",
         ));
     }
-    let path = app.files.root.join(&id);
-    let mut owned = false;
-    let result = async {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
-        owned = true;
-        let mut stream = body.into_data_stream();
-        let mut size = 0u64;
-        loop {
-            let chunk = tokio::select! {
+    let part_path = app.files.root.join(format!("{id}.part"));
+    let final_path = app.files.root.join(&id);
+    // The reservation is owned by this task. Any early return or panic cleans
+    // the partial object/row and then drops the guard, releasing the bytes.
+    let inner = upload_inner(
+        &app,
+        &access,
+        &location,
+        body,
+        length,
+        max,
+        kind,
+        &id,
+        &part_path,
+        &final_path,
+        &mut reservation,
+    );
+    let result = match AssertUnwindSafe(inner).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => Err(Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "文件上传失败，请检查服务端存储",
+        )),
+    };
+    match result {
+        Ok(entry) => Ok(entry),
+        Err(error) => {
+            if !reservation.is_active() {
+                // The database commit already succeeded; never delete a
+                // committed object merely because a later step panicked.
+                return Err(Error::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "文件已保存，但响应生成失败，请刷新确认",
+                ));
+            }
+            let cleaned = cleanup_failed_upload(&app, &id, kind, &mut reservation).await;
+            if cleaned {
+                Err(error)
+            } else {
+                Err(upload_cleanup_error())
+            }
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+async fn upload_inner(
+    app: &Arc<App>,
+    access: &Access,
+    location: &FileLocation,
+    body: Body,
+    length: Option<u64>,
+    max: u64,
+    kind: FileKind,
+    id: &str,
+    part_path: &std::path::Path,
+    final_path: &std::path::Path,
+    reservation: &mut QuotaReservation,
+) -> Api<FileEntry> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part_path)
+        .await?;
+    let idle = app.transfer_idle();
+    let max_duration_seconds = app.hardening.read().unwrap().transfers.max_duration_seconds;
+    let deadline = (max_duration_seconds > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(max_duration_seconds));
+    let mut stream = body.into_data_stream();
+    let mut size = 0u64;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = access.cancel.cancelled() => return Err(denied()),
+            _ = wait_for_deadline(deadline) => return Err(too_long(kind)),
+            next = tokio::time::timeout(idle, stream.next()) => next.map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "上传接收超时"))?,
+        };
+        let Some(chunk) = chunk else { break };
+        let mut chunk =
+            chunk.map_err(|_| Error(StatusCode::BAD_REQUEST, "上传连接中断，文件未保存"))?;
+        size = size
+            .checked_add(chunk.len() as u64)
+            .filter(|n| *n <= max)
+            .ok_or_else(|| upload_too_large(kind))?;
+        while !chunk.is_empty() {
+            let n = tokio::select! {
                 biased;
                 _ = access.cancel.cancelled() => return Err(denied()),
-                next = tokio::time::timeout(Duration::from_secs(30), stream.next()) => next.map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "上传接收超时"))?,
+                _ = wait_for_deadline(deadline) => return Err(too_long(kind)),
+                n = app.files.upload.chunk(chunk.len()) => n,
             };
-            let Some(chunk) = chunk else { break };
-            let mut chunk = chunk.map_err(|_| {
-                Error(StatusCode::BAD_REQUEST, "上传连接中断，文件未保存")
-            })?;
-            size = size
-                .checked_add(chunk.len() as u64)
-                .filter(|n| *n <= max)
-                .ok_or_else(|| upload_too_large(kind))?;
-            while !chunk.is_empty() {
-                let n = tokio::select! {
-                    biased;
-                    _ = access.cancel.cancelled() => return Err(denied()),
-                    n = app.files.upload.chunk(chunk.len()) => n,
-                };
-                let data = chunk.split_to(n);
-                tokio::select! {
-                    biased;
-                    _ = access.cancel.cancelled() => return Err(denied()),
-                    result = file.write_all(&data) => result?,
-                };
-            }
+            let data = chunk.split_to(n);
+            tokio::select! {
+                biased;
+                _ = access.cancel.cancelled() => return Err(denied()),
+                _ = wait_for_deadline(deadline) => return Err(too_long(kind)),
+                result = file.write_all(&data) => result?,
+            };
         }
-        if length.is_some_and(|expected| expected != size) {
-            return Err(Error(StatusCode::BAD_REQUEST, "上传长度不完整，文件未保存"));
-        }
-        file.sync_all().await?;
-        drop(file);
-        match kind {
-            FileKind::Channel => {
-                app.finish_file(&access, id.clone(), size, kind).await?;
-                Ok(FileEntry {
-                    id: id.clone(),
-                    name: location.name,
-                    size,
-                    created: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64),
-                    kind: None,
-                    mime: None,
-                    width: None,
-                    height: None,
-                    thumbnail: None,
-                })
-            }
-            FileKind::Attachment => {
-                // Decoding/thumbnail encoding runs off the async workers; the
-                // uploaded bytes are on disk and the row is still `ready=0`.
-                let analyzed_path = path.clone();
-                let spec = tokio::task::spawn_blocking(move || analyze_attachment(&analyzed_path))
-                    .await
-                    .map_err(|error| Error::from(anyhow::Error::from(error)))??;
-                app.finish_attachment(&access, id.clone(), size, spec).await
-            }
-        }
-    }.await;
-    if result.is_err() {
-        // Keep the reservation if disk cleanup fails, so startup can recover it.
-        if owned {
-            remove_object(path).await?;
-        }
-        app.store.discard_file(id, kind).await?;
     }
-    result
+    if length.is_some_and(|expected| expected != size) {
+        return Err(Error(StatusCode::BAD_REQUEST, "上传长度不完整，文件未保存"));
+    }
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return Err(too_long(kind));
+    }
+    file.sync_all().await?;
+    drop(file);
+    fs::rename(part_path, final_path).await?;
+    match kind {
+        FileKind::Channel => {
+            app.finish_file(access, reservation, id.to_owned(), size, kind)
+                .await?;
+            Ok(FileEntry {
+                id: id.to_owned(),
+                name: location.name.clone(),
+                size,
+                created: Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64,
+                ),
+                kind: None,
+                mime: None,
+                width: None,
+                height: None,
+                thumbnail: None,
+            })
+        }
+        FileKind::Attachment => {
+            // Decoding/thumbnail encoding runs off the async workers; the
+            // uploaded bytes are on disk and the row is still `ready=0`.
+            let analyzed_path = final_path.to_owned();
+            let image_slots = Arc::clone(&app.image_analysis);
+            let spec = tokio::task::spawn_blocking(move || {
+                analyze_attachment(&analyzed_path, image_slots)
+            })
+            .await
+            .map_err(|error| Error::from(anyhow::Error::from(error)))??;
+            app.finish_attachment(access, reservation, id.to_owned(), size, spec)
+                .await
+        }
+    }
 }
 async fn ticket(
     State(app): State<Arc<App>>,
@@ -1155,9 +1450,19 @@ async fn ticket_with(
     let mut all = app.files.tickets.lock().unwrap();
     let now = std::time::Instant::now();
     all.retain(|_, t| t.expires > now && !t.access.cancel.is_cancelled());
-    if all.len() >= 40 {
+    let own_count = all
+        .values()
+        .filter(|ticket| ticket.access.uid == access.uid)
+        .count();
+    if own_count >= MAX_DOWNLOAD_TICKETS_PER_USER {
         return Err(Error(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+            "下载票据数量已达上限，请稍后重试",
+        ));
+    }
+    if all.len() >= GLOBAL_DOWNLOAD_TICKETS {
+        return Err(Error(
+            StatusCode::TOO_MANY_REQUESTS,
             "下载准备繁忙，请稍后重试",
         ));
     }
@@ -1168,7 +1473,7 @@ async fn ticket_with(
             access,
             entry,
             kind,
-            expires: now + Duration::from_secs(30),
+            expires: now + app.files.ticket_ttl(),
         },
     );
     Ok(Json(
@@ -1291,6 +1596,7 @@ async fn file_response(
     if object.is_cancelled() {
         return Err(Error(StatusCode::NOT_FOUND, "文件已删除"));
     }
+    let transfer = app.acquire_transfer(&access.uid)?;
     let permit = app.files.reserve(&app)?;
     if preview && entry.size > 16 * 1024 * 1024 {
         return Err(Error(
@@ -1302,25 +1608,30 @@ async fn file_response(
     if file.metadata().await?.len() != entry.size {
         return Err(Error::from(anyhow::anyhow!("文件长度与索引不一致")));
     }
-    let (file, mime, permit) = if preview {
+    let (file, mime, permit, transfer) = if preview {
         let source = file.into_std().await;
         // The parser owns the file and transfer slot even if its HTTP future drops.
-        let (source, mime, permit) = tokio::task::spawn_blocking(move || {
-            image_type(source).map(|(source, mime)| (source, mime, permit))
+        let (source, mime, permit, transfer) = tokio::task::spawn_blocking(move || {
+            image_type(source).map(|(source, mime)| (source, mime, permit, transfer))
         })
         .await
         .map_err(|e| Error::from(anyhow::Error::from(e)))??;
-        (fs::File::from_std(source), mime, permit)
+        (fs::File::from_std(source), mime, permit, transfer)
     } else {
-        (file, "application/octet-stream", permit)
+        (file, "application/octet-stream", permit, transfer)
     };
     if access.cancel.is_cancelled() || object.is_cancelled() {
         return Err(denied());
     }
     let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(1);
     let size = entry.size;
+    let idle = app.transfer_idle();
+    let max_duration_seconds = app.hardening.read().unwrap().transfers.max_duration_seconds;
+    let deadline = (max_duration_seconds > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(max_duration_seconds));
     tokio::spawn(async move {
         let _permit = permit;
+        let _transfer = transfer;
         let mut file = file;
         let copying = async {
             let mut remaining = size;
@@ -1329,7 +1640,7 @@ async fn file_response(
                 let n = app.files.download.chunk(available).await;
                 let mut data = vec![0; n];
                 file.read_exact(&mut data).await?;
-                if tokio::time::timeout(Duration::from_secs(30), tx.send(Ok(Bytes::from(data))))
+                if tokio::time::timeout(idle, tx.send(Ok(Bytes::from(data))))
                     .await
                     .map_err(|_| {
                         std::io::Error::new(std::io::ErrorKind::TimedOut, "download stalled")
@@ -1347,6 +1658,10 @@ async fn file_response(
             _ = access.cancel.cancelled() => Ok(()),
             _ = object.cancelled() => Ok(()),
             _ = tx.closed() => Ok(()),
+            _ = wait_for_deadline(deadline) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "download time limit exceeded",
+            )),
             result = copying => result,
         };
         if let Err(error) = result {
@@ -1449,7 +1764,10 @@ fn detect_video(prefix: &[u8]) -> Option<(AttachmentKind, &'static str)> {
     None
 }
 
-fn analyze_attachment(path: &std::path::Path) -> Api<AnalyzedAttachment> {
+fn analyze_attachment(
+    path: &std::path::Path,
+    image_slots: Arc<Semaphore>,
+) -> Api<AnalyzedAttachment> {
     let file = std::fs::File::open(path)?;
     let reader = image::ImageReader::new(BufReader::new(file)).with_guessed_format()?;
     let format = reader.format();
@@ -1461,6 +1779,11 @@ fn analyze_attachment(path: &std::path::Path) -> Api<AnalyzedAttachment> {
                 | image::ImageFormat::Gif
                 | image::ImageFormat::WebP
         ) {
+            // Only image decoding/thumbnail encoding consumes this fixed
+            // server-wide semaphore; ordinary file/video uploads never do.
+            let _permit = image_slots
+                .try_acquire_owned()
+                .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS, "图片处理繁忙，请稍后重试"))?;
             return analyze_image(reader, format);
         }
     }

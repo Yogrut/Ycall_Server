@@ -220,7 +220,27 @@ async fn message_rate_limit_is_per_uid_shared_across_scopes_and_keeps_connection
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(&temp.path().join("message-rate.sqlite3")).unwrap();
     let (admin_key, admin_public) = key();
-    store.init_admin(admin_public.clone()).await.unwrap();
+    let admin_uid = store.init_admin(admin_public.clone()).await.unwrap();
+    // New-install server-guests is the voice/read baseline only; grant the
+    // second identity Text explicitly to test per-UID isolation.
+    let (member_key, member_public) = key();
+    let member_uid = store
+        .authenticate(member_public.clone(), String::new())
+        .await
+        .unwrap()
+        .uid;
+    store
+        .set_group_rights(
+            AdminActor::Identity(admin_uid),
+            member_uid,
+            Permissions {
+                speak: true,
+                text: true,
+                ..Permissions::default()
+            },
+        )
+        .await
+        .unwrap();
     let (app, url, task) = start(store.clone()).await;
     let (mut admin, welcome) = login(&url, &admin_key, &admin_public, "").await;
     assert!(matches!(welcome, Event::Welcome { .. }));
@@ -275,7 +295,6 @@ async fn message_rate_limit_is_per_uid_shared_across_scopes_and_keeps_connection
         .await
         .0
     );
-    let (member_key, member_public) = key();
     let (mut member, welcome) = login(&url, &member_key, &member_public, "").await;
     assert!(matches!(welcome, Event::Welcome { .. }));
     let (ok, message) = command(
@@ -417,8 +436,12 @@ async fn control_read_timeout_is_logged_as_read_timeout_without_full_addresses()
         "slow-client emit overwrote the read_timeout reason: {close_line}"
     );
     assert!(
-        logs.contains("peer=127.0.*.*:"),
-        "peer must be redacted to a prefix and port: {logs}"
+        logs.contains("peer=127.0.*.* "),
+        "peer must be redacted to a prefix without port: {logs}"
+    );
+    assert!(
+        !logs.contains("peer=127.0.*.*:"),
+        "redacted peer must not contain a source port: {logs}"
     );
     assert!(
         !logs.contains("127.0.0.1"),
@@ -468,9 +491,10 @@ async fn normal_peer_close_is_logged_as_peer_close_with_redacted_peer() {
         "normal close must be peer_close: {logs}"
     );
     assert!(
-        logs.contains("peer=127.0.*.*:"),
+        logs.contains("peer=127.0.*.* "),
         "missing redacted peer: {logs}"
     );
+    assert!(!logs.contains("peer=127.0.*.*:"));
     assert!(
         !logs.contains("127.0.0.1"),
         "full peer/server address leaked into logs: {logs}"
@@ -564,9 +588,10 @@ async fn failed_authentication_is_logged_without_credentials_or_full_addresses()
         "missing auth failure event: {logs}"
     );
     assert!(
-        logs.contains("peer=127.0.*.*:"),
+        logs.contains("peer=127.0.*.* "),
         "missing redacted auth-failure peer: {logs}"
     );
+    assert!(!logs.contains("peer=127.0.*.*:"));
     assert!(
         !logs.contains(&public),
         "public key must not be logged: {logs}"
@@ -578,6 +603,90 @@ async fn failed_authentication_is_logged_without_credentials_or_full_addresses()
     assert!(
         !logs.contains("SuperSecret-Test-123"),
         "auth-failure log must not include the supplied password: {logs}"
+    );
+    shutdown(&app, server_task, None).await;
+}
+
+#[tokio::test]
+async fn hardening_logs_never_expose_message_text_filenames_tokens_or_full_addresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("log-privacy.sqlite3")).unwrap();
+    let (key, public) = key();
+    store.init_admin(public.clone()).await.unwrap();
+    let buffer = logs();
+    let (app, url, server_task) = start(store).await;
+    let (mut socket, welcome) = login(&url, &key, &public, "").await;
+    let Event::Welcome { session, uid, .. } = welcome else {
+        panic!("missing welcome");
+    };
+
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    let filename = format!("private-{marker}.txt");
+    let file_body = format!("SECRET-FILE-BODY-{marker}");
+    let message_body = format!("SECRET-MESSAGE-BODY-{marker}");
+    let (ok, message) = command(
+        &mut socket,
+        Command::Text {
+            request: "privacy-text".into(),
+            text: message_body.clone(),
+            scope: ycall_server::protocol::TextScope::Channel,
+        },
+    )
+    .await;
+    assert!(ok, "privacy text failed: {message}");
+
+    let origin = url
+        .trim_end_matches("/api/ycall/ws")
+        .replacen("ws://", "http://", 1);
+    let uploaded = reqwest::Client::new()
+        .put(format!("{origin}/api/ycall/files/lobby/{filename}"))
+        .header("authorization", format!("Bearer {session}"))
+        .body(file_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status().as_u16(), 200);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let logs = buffer.text();
+    let short_uid = &uid[..uid.len().min(8)];
+    assert!(
+        logs.contains("quota_calibrated"),
+        "missing quota log: {logs}"
+    );
+    assert!(
+        logs.contains(&format!("uid={short_uid}")),
+        "session_open must keep the short UID: {logs}"
+    );
+    assert!(
+        logs.contains("nickname=同名用户"),
+        "session_open must keep the nickname: {logs}"
+    );
+    assert!(
+        !logs.contains(&filename),
+        "filename leaked into logs: {logs}"
+    );
+    assert!(
+        !logs.contains(&file_body),
+        "file content leaked into logs: {logs}"
+    );
+    assert!(
+        !logs.contains(&message_body),
+        "message body leaked into logs: {logs}"
+    );
+    assert!(
+        !logs.contains(&session),
+        "session token leaked into logs: {logs}"
+    );
+    assert!(!logs.contains(&uid), "full UID leaked into logs: {logs}");
+    assert!(
+        !logs.contains(&temp.path().display().to_string()),
+        "database path leaked into logs: {logs}"
+    );
+    assert!(!logs.contains("127.0.0.1"), "full address leaked: {logs}");
+    assert!(
+        !logs.contains("peer=127.0.*.*:"),
+        "source port leaked in peer: {logs}"
     );
     shutdown(&app, server_task, None).await;
 }
@@ -1318,8 +1427,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
             .unwrap()
             .permissions("lobby"),
         Permissions {
-            text: true,
-            download: true,
+            speak: true,
             ..Permissions::default()
         }
     );
@@ -1338,8 +1446,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
             .find(|m| m["uid"] == uid)
             .unwrap()["permissions"],
         json!(Permissions {
-            text: true,
-            download: true,
+            speak: true,
             ..Permissions::default()
         })
     );
@@ -1919,8 +2026,7 @@ async fn identities_admission_permissions_and_channels_survive_restart_without_l
             .unwrap()
             .permissions("lobby"),
         Permissions {
-            text: true,
-            download: true,
+            speak: true,
             ..Permissions::default()
         }
     );
@@ -2213,7 +2319,7 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
 }
 
 #[tokio::test]

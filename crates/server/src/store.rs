@@ -29,6 +29,16 @@ impl std::fmt::Display for Rejected {
     }
 }
 impl std::error::Error for Rejected {}
+/// A bounded record/resource limit was reached. HTTP file routes surface this
+/// as 409 so clients can distinguish capacity limits from malformed requests.
+#[derive(Debug)]
+pub(crate) struct LimitReached(pub &'static str);
+impl std::fmt::Display for LimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for LimitReached {}
 #[derive(Debug)]
 pub(crate) struct Busy;
 impl std::fmt::Display for Busy {
@@ -183,7 +193,7 @@ impl Store {
             bail!("该数据库不属于 Ycall；旧账户/TS 数据库须原样保留，请使用单独路径");
         }
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 17 {
+        if version > 18 {
             bail!("Ycall 数据库版本较新，不能降级打开");
         }
         tx.execute_batch("PRAGMA application_id=1497579852; CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS identities(uid TEXT PRIMARY KEY,public_key TEXT NOT NULL,admin INTEGER NOT NULL DEFAULT 0,speak INTEGER NOT NULL DEFAULT 1,text INTEGER NOT NULL DEFAULT 0,banned INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT NOT NULL); PRAGMA user_version=2;")?;
@@ -265,7 +275,10 @@ impl Store {
         if version < 17 {
             crate::history::migrate(&tx)?;
         }
-        tx.pragma_update(None, "user_version", 17)?;
+        if version < 18 {
+            crate::hardening::migrate(&tx)?;
+        }
+        tx.pragma_update(None, "user_version", 18)?;
         tx.execute(
             "INSERT OR IGNORE INTO config VALUES('server_id',?1)",
             [uuid::Uuid::new_v4().to_string()],

@@ -166,6 +166,15 @@ fn chat_settings_row(db: &Connection) -> Option<String> {
     .optional()
     .unwrap()
 }
+fn hardening_settings_row(db: &Connection) -> Option<String> {
+    db.query_row(
+        "SELECT value FROM config WHERE key='hardening_settings'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap()
+}
 
 fn count(db: &Connection, table: &str) -> i64 {
     db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -208,8 +217,8 @@ fn full_snapshot(db: &Connection) -> BTreeMap<&'static str, Vec<String>> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshots {
-    /// Config rows other than `chat_settings`; v16 -> v17 may only add that row.
-    config_without_chat: Vec<String>,
+    /// Config rows other than the rows seeded by v17/v18 migrations.
+    config_preserved: Vec<String>,
     tables: BTreeMap<&'static str, Vec<String>>,
     /// The v16 attachment projection (without the v17 columns).
     attachments_v16: Vec<String>,
@@ -217,9 +226,9 @@ struct Snapshots {
 
 fn snapshot(db: &Connection) -> Snapshots {
     Snapshots {
-        config_without_chat: select_rows(
+        config_preserved: select_rows(
             db,
-            "SELECT key,value FROM config WHERE key <> 'chat_settings'",
+            "SELECT key,value FROM config WHERE key NOT IN ('chat_settings','hardening_settings')",
         ),
         tables: PRESERVED_TABLES
             .into_iter()
@@ -257,9 +266,9 @@ fn assert_v16_shape(db: &Connection) {
     );
 }
 
-fn assert_v17_shape(db: &Connection) {
+fn assert_v18_shape(db: &Connection) {
     assert_eq!(application_id(db), APPLICATION_ID);
-    assert_eq!(user_version(db), 17);
+    assert_eq!(user_version(db), 18);
     assert!(has_table(db, "messages"));
     assert!(has_table(db, "attachment_thumbnails"));
     assert_columns(db, "attachments", &V17_ATTACHMENT_COLUMNS);
@@ -292,6 +301,10 @@ fn assert_v17_shape(db: &Connection) {
     for index in V17_INDEXES {
         assert!(has_index(db, index), "v17 must have index {index}");
     }
+    assert!(
+        hardening_settings_row(db).is_some(),
+        "v18 must seed hardening_settings"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -481,7 +494,8 @@ async fn seed_v16(path: &Path) -> V16Seed {
              ALTER TABLE attachments DROP COLUMN mime;
              ALTER TABLE attachments DROP COLUMN width;
              ALTER TABLE attachments DROP COLUMN height;
-             DELETE FROM config WHERE key IN ('chat_settings','chat_last_created_at');
+             DELETE FROM config WHERE key IN ('chat_settings','chat_last_created_at','hardening_settings');
+             DELETE FROM audit WHERE action='guest_default_permissions';
              PRAGMA user_version=16;",
         )
         .unwrap();
@@ -686,7 +700,7 @@ async fn v16_migration_preserves_existing_data_and_marks_only_old_attachments_le
     let new_attachment_id = "55555555-5555-4555-8555-555555555555".to_owned();
     {
         let db = Connection::open(&path).unwrap();
-        assert_v17_shape(&db);
+        assert_v18_shape(&db);
         assert_eq!(count(&db, "messages"), 0);
         assert_eq!(count(&db, "attachment_thumbnails"), 0);
         assert_eq!(count(&db, "attachments"), seed.legacy.len() as i64);
@@ -808,7 +822,7 @@ async fn v16_migration_preserves_existing_data_and_marks_only_old_attachments_le
     assert_eq!(reopened_history, channel_history);
     drop(reopened);
     let db = Connection::open(&path).unwrap();
-    assert_v17_shape(&db);
+    assert_v18_shape(&db);
     assert_eq!(
         full_snapshot(&db),
         before_reopen,
@@ -854,14 +868,11 @@ fn assert_fixed_database_upgrades_cleanly(path: &Path, seed: &V16Seed) {
     let store = Store::open(path).unwrap();
     drop(store);
     let db = Connection::open(path).unwrap();
-    assert_v17_shape(&db);
+    assert_v18_shape(&db);
     let after = snapshot(&db);
     assert_eq!(after.tables, seed.snapshots.tables);
     assert_eq!(after.attachments_v16, seed.snapshots.attachments_v16);
-    assert_eq!(
-        after.config_without_chat,
-        seed.snapshots.config_without_chat
-    );
+    assert_eq!(after.config_preserved, seed.snapshots.config_preserved);
     assert!(chat_settings_row(&db).is_some());
     assert_eq!(count(&db, "messages"), 0);
     assert_eq!(count(&db, "attachment_thumbnails"), 0);
@@ -1483,7 +1494,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     }
     {
         let db = Connection::open(&backup_path).unwrap();
-        assert_v17_shape(&db);
+        assert_v18_shape(&db);
         assert_eq!(
             full_snapshot(&db),
             source_rows,

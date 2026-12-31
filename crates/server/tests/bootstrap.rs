@@ -208,7 +208,7 @@ async fn v3_channel_migration_keeps_identity_channels_and_file_index() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        17
+        18
     );
 }
 
@@ -623,7 +623,7 @@ async fn v10_dates_upgrade_preserves_files_and_leaves_unknown_dates_null() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        17
+        18
     );
 }
 

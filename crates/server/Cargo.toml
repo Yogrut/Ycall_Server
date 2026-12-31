@@ -35,6 +35,12 @@ rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", 
 x509-parser = { version = "=0.18.1", features = ["verify"] }
 time = "=0.3.55"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["process", "test-util"] }
 tower = { version = "0.5", features = ["util"] }

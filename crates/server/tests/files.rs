@@ -258,6 +258,20 @@ impl Fixture {
         assert_eq!(response.status(), StatusCode::OK);
         value(response).await["path"].as_str().unwrap().into()
     }
+    async fn set_hardening(&self, max_per_user: u32, max_duration_seconds: u64) -> Response {
+        self.admin(json!({
+            "type": "hardening_settings",
+            "settings": {
+                "quota": {"max_total_bytes": 2147483648u64, "min_free_bytes": 0},
+                "transfers": {
+                    "max_per_user": max_per_user,
+                    "max_duration_seconds": max_duration_seconds
+                },
+                "message_rate": {"burst": 5, "per_second": 2}
+            }
+        }))
+        .await
+    }
     async fn close(mut self) {
         self.socket.close(None).await.unwrap();
         self.administrator.get_mut().close(None).await.unwrap();
@@ -328,7 +342,8 @@ async fn attachment_request(socket: &mut Socket, id: &str, request: &str) -> (bo
 }
 
 #[tokio::test]
-async fn guest_defaults_allow_text_download_and_voice_but_reject_uploads_and_management() {
+async fn guest_defaults_allow_voice_read_and_list_but_reject_text_download_uploads_and_management()
+{
     let f = Fixture::new().await;
     f.set_group_rights(&f.uid, true, true).await;
     let file = value(
@@ -353,18 +368,31 @@ async fn guest_defaults_allow_text_download_and_voice_but_reject_uploads_and_man
     assert!(access.sources.iter().any(|s| s.id == "server-guests"));
     assert!(!access.admin);
     let effective = access.permissions("lobby");
-    assert!(effective.text && effective.speak && effective.download);
-    assert!(!effective.upload && !effective.attach_files && !effective.delete_files);
+    assert!(effective.speak);
+    assert!(
+        !effective.text
+            && !effective.download
+            && !effective.upload
+            && !effective.attach_files
+            && !effective.delete_files,
+        "v18 guest baseline grants voice/read/list only"
+    );
     let listed = f
         .request("GET", "/api/ycall/files/lobby", &token, Body::empty())
         .await;
     assert_eq!(listed.status(), StatusCode::OK);
-    let link = f.ticket(&token, id).await;
-    let response = f.request("GET", &link, "", Body::empty()).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let ticket = f
+        .request(
+            "POST",
+            &format!("/api/ycall/files/lobby/{id}/ticket"),
+            &token,
+            Body::empty(),
+        )
+        .await;
     assert_eq!(
-        response.into_body().collect().await.unwrap().to_bytes(),
-        "guest bytes"
+        ticket.status(),
+        StatusCode::FORBIDDEN,
+        "guest Text/Download defaults are off; only listing/reading remains"
     );
     for path in [
         "/api/ycall/files/lobby/denied.txt",
@@ -401,7 +429,7 @@ async fn guest_defaults_allow_text_download_and_voice_but_reject_uploads_and_man
             json!({"type":"controls","send":true,"receive":true}),
             true,
         ),
-        ("text", json!({"type":"text","text":"allowed"}), true),
+        ("text", json!({"type":"text","text":"denied"}), false),
         (
             "delete",
             json!({"type":"manage","command":{"type":"delete_group","id":"server-guests"}}),
@@ -976,6 +1004,13 @@ async fn interrupted_http_uploads_release_capacity_and_allow_same_name_retry() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut f = Fixture::new().await;
     f.set_group_rights(&f.uid, true, true).await;
+    // This regression fills all four global transfer slots with one UID, so
+    // raise the per-user cap to 4 while keeping the global limit at 4.
+    assert_eq!(
+        f.set_hardening(4, 1800).await.status(),
+        StatusCode::OK,
+        "test hardening settings must be accepted"
+    );
     let authority = f
         .url
         .strip_prefix("http://")
@@ -1002,7 +1037,7 @@ async fn interrupted_http_uploads_release_capacity_and_allow_same_name_retry() {
             Body::empty(),
         )
         .await;
-    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(f.pending_count(), 4, "rejected upload reserved a file");
     f.socket
         .send(Message::Text(

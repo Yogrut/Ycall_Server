@@ -2,12 +2,16 @@ use crate::permissions::{AccessState, Capability::*};
 use crate::{
     config::Config,
     files::{self, Access, Direction, FileKind, FileLocation, Files},
+    hardening::{
+        error_category, Quota, QuotaReservation, TokenBuckets, TransferGuard, TransferLimiter,
+        HISTORY_BURST, HISTORY_CONCURRENCY, HISTORY_PER_SECOND, IMAGE_ANALYSIS_CONCURRENCY,
+    },
     history, identity,
     media::{OpusPacket, MAX_PACKET_AGE, TRACKS},
     protocol::{
         Channel, ChannelKind, ChannelPasswordChange, ChatSettings, Command, Event, FileEntry,
-        ManagementCommand, Member, ServerConfig, ServerInfo, ServerSettings, Snapshot, TextScope,
-        VERSION,
+        HardeningSettings, ManagementCommand, Member, ServerConfig, ServerInfo, ServerSettings,
+        Snapshot, StorageUsage, TextScope, VERSION,
     },
     store::{AdminActor, Busy, Rejected, Store},
 };
@@ -123,68 +127,7 @@ struct PendingCommand {
     command: Command,
     voice_cancel: CancellationToken,
 }
-const MESSAGE_BURST: f64 = 5.0;
-const MESSAGE_REFILL_PER_SECOND: f64 = 2.0;
-const MESSAGE_BUCKET_IDLE: Duration = Duration::from_secs(60);
-const MESSAGE_BUCKETS_MAX: usize = 1024;
 const MESSAGE_RATE_REJECTED: &str = "发送过于频繁，请稍后再试";
-/// Per-UID token bucket shared by channel text, server broadcast and attachment
-/// publishing. It is an in-memory safety limit, not a persistent quota.
-struct MessageBucket {
-    tokens: f64,
-    last: Instant,
-}
-impl MessageBucket {
-    fn new(now: Instant) -> Self {
-        Self {
-            tokens: MESSAGE_BURST,
-            last: now,
-        }
-    }
-    fn take(&mut self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last);
-        self.tokens =
-            (self.tokens + elapsed.as_secs_f64() * MESSAGE_REFILL_PER_SECOND).min(MESSAGE_BURST);
-        self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-#[cfg(test)]
-mod message_bucket_tests {
-    use super::{MessageBucket, MESSAGE_BURST};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn token_bucket_allows_burst_then_refills_two_per_second() {
-        assert_eq!(MESSAGE_BURST, 5.0);
-        let start = Instant::now();
-        let mut bucket = MessageBucket::new(start);
-        for _ in 0..5 {
-            assert!(bucket.take(start));
-        }
-        assert!(!bucket.take(start));
-        assert!(bucket.take(start + Duration::from_millis(500)));
-        assert!(!bucket.take(start + Duration::from_millis(500)));
-        assert!(bucket.take(start + Duration::from_millis(1000)));
-        assert!(!bucket.take(start + Duration::from_millis(1000)));
-    }
-
-    #[test]
-    fn token_bucket_caps_refill_at_the_burst_size() {
-        let start = Instant::now();
-        let later = start + Duration::from_secs(60);
-        let mut bucket = MessageBucket::new(start);
-        for _ in 0..5 {
-            assert!(bucket.take(later));
-        }
-        assert!(!bucket.take(later));
-    }
-}
 pub struct App {
     pub config: Config,
     pub store: Store,
@@ -195,7 +138,14 @@ pub struct App {
     pub(crate) auth: Arc<Semaphore>,
     pub(crate) management: crate::management::Operations,
     attempts: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
-    message_buckets: std::sync::Mutex<HashMap<String, MessageBucket>>,
+    message_buckets: TokenBuckets,
+    history_buckets: TokenBuckets,
+    pub(crate) history_slots: Arc<Semaphore>,
+    pub(crate) image_analysis: Arc<Semaphore>,
+    pub(crate) quota: Arc<Quota>,
+    pub(crate) transfers: Arc<TransferLimiter>,
+    pub(crate) hardening: RwLock<HardeningSettings>,
+    transfer_idle_override_ms: AtomicU64,
     pub(crate) chat: RwLock<ChatSettings>,
     history_notify: tokio::sync::Notify,
     media: native::NativeUdp,
@@ -272,6 +222,25 @@ impl App {
         store.cleanup_channels(None).await?;
         let files = Files::open(&store).await?;
         let chat = store.chat_settings().await?;
+        let hardening = store.hardening_settings().await?;
+        let quota = Quota::new(store.file_root());
+        match quota.calibrate(&store).await {
+            Ok(usage) => tracing::info!(
+                used_bytes = usage.used_bytes,
+                reserved_bytes = usage.reserved_bytes,
+                channel_files_bytes = usage.channel_files_bytes,
+                attachments_bytes = usage.attachments_bytes,
+                thumbnails_bytes = usage.thumbnails_bytes,
+                unreferenced_bytes = usage.unreferenced_bytes,
+                disk_free_bytes = usage.disk_free_bytes.unwrap_or(0),
+                disk_free_known = usage.disk_free_bytes.is_some(),
+                "quota_calibrated"
+            ),
+            Err(error) => tracing::error!(
+                error = %error_category(&error),
+                "quota calibration failed; uploads are closed until a later calibration succeeds"
+            ),
+        }
         let rooms = store
             .channels()
             .await?
@@ -295,7 +264,14 @@ impl App {
             auth: Arc::new(Semaphore::new(2)),
             management: crate::management::Operations::default(),
             attempts: std::sync::Mutex::new(HashMap::new()),
-            message_buckets: std::sync::Mutex::new(HashMap::new()),
+            message_buckets: TokenBuckets::new(),
+            history_buckets: TokenBuckets::new(),
+            history_slots: Arc::new(Semaphore::new(HISTORY_CONCURRENCY)),
+            image_analysis: Arc::new(Semaphore::new(IMAGE_ANALYSIS_CONCURRENCY)),
+            quota,
+            transfers: TransferLimiter::new(),
+            hardening: RwLock::new(hardening),
+            transfer_idle_override_ms: AtomicU64::new(0),
             chat: RwLock::new(chat),
             history_notify: tokio::sync::Notify::new(),
             media,
@@ -335,23 +311,70 @@ impl App {
         true
     }
     fn allow_message(&self, uid: &str) -> bool {
-        let now = Instant::now();
-        let mut buckets = self.message_buckets.lock().unwrap();
-        buckets
-            .retain(|_, bucket| now.saturating_duration_since(bucket.last) < MESSAGE_BUCKET_IDLE);
-        if !buckets.contains_key(uid) && buckets.len() >= MESSAGE_BUCKETS_MAX {
-            if let Some(oldest) = buckets
-                .iter()
-                .min_by_key(|(_, bucket)| bucket.last)
-                .map(|(uid, _)| uid.clone())
-            {
-                buckets.remove(&oldest);
-            }
-        }
-        buckets
-            .entry(uid.to_owned())
-            .or_insert_with(|| MessageBucket::new(now))
-            .take(now)
+        let (burst, per_second) = {
+            let settings = self.hardening.read().unwrap();
+            (
+                f64::from(settings.message_rate.burst),
+                f64::from(settings.message_rate.per_second),
+            )
+        };
+        self.message_buckets
+            .allow(uid, burst, per_second, Instant::now())
+    }
+    fn allow_history(&self, uid: &str) -> bool {
+        self.history_buckets
+            .allow(uid, HISTORY_BURST, HISTORY_PER_SECOND, Instant::now())
+    }
+    pub(crate) fn transfer_idle(&self) -> Duration {
+        crate::hardening::transfer_idle_timeout(
+            self.transfer_idle_override_ms.load(Ordering::Relaxed),
+        )
+    }
+    pub(crate) fn acquire_transfer(
+        &self,
+        uid: &str,
+    ) -> std::result::Result<TransferGuard, files::Error> {
+        let max = self.hardening.read().unwrap().transfers.max_per_user as usize;
+        self.transfers.acquire(uid, max).map_err(|_| {
+            files::Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "同时传输数量已达上限，请等待已有传输完成",
+            )
+        })
+    }
+    /// Test-only hook: shorten the normally fixed 30 s idle watchdog. This is
+    /// not exposed through protocol, environment or administrator settings.
+    #[doc(hidden)]
+    pub fn set_transfer_idle_for_test(&self, duration: Duration) {
+        self.transfer_idle_override_ms
+            .store(duration.as_millis() as u64, Ordering::Relaxed);
+    }
+    /// Test-only hook: simulate a failed startup calibration without changing
+    /// real storage. Uploads must then be refused while chat/voice continue.
+    #[doc(hidden)]
+    pub fn set_quota_calibrated_for_test(&self, calibrated: bool) {
+        self.quota.set_calibrated_for_test(calibrated);
+    }
+    /// Test-only access to the fixed image-analysis semaphore.
+    #[doc(hidden)]
+    pub fn image_analysis_slots_for_test(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.image_analysis)
+    }
+    /// Test-only access to the fixed history-concurrency semaphore.
+    #[doc(hidden)]
+    pub fn history_slots_for_test(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.history_slots)
+    }
+    /// Test-only usage snapshot without a websocket round trip.
+    #[doc(hidden)]
+    pub fn storage_usage_for_test(&self) -> StorageUsage {
+        self.quota.usage()
+    }
+    /// Test-only immediate metadata reconciliation (the production task runs
+    /// the same operation every five minutes).
+    #[doc(hidden)]
+    pub async fn reconcile_quota_for_test(&self) -> Result<()> {
+        self.quota.reconcile(&self.store).await
     }
     pub async fn drain(&self) -> Result<()> {
         self.shutdown.cancel();
@@ -387,6 +410,7 @@ impl App {
         let hub = self.hub.lock().await;
         let session = checked_file_session(&hub, token, channel, direction)?;
         let scope = session.files.read().unwrap();
+        let uid = session.member.read().unwrap().uid.clone();
         let cancel = match direction {
             Some(Direction::Upload) => &scope.upload,
             Some(Direction::Attach) => &scope.message,
@@ -397,11 +421,13 @@ impl App {
             None => &scope.channel,
         }
         .clone();
-        Ok(Access {
+        let access = Access {
             token: token.to_owned(),
             channel: channel.to_owned(),
+            uid,
             cancel,
-        })
+        };
+        Ok(access)
     }
     pub(crate) async fn reserve_file(
         &self,
@@ -529,6 +555,7 @@ impl App {
     pub(crate) async fn finish_file(
         &self,
         access: &Access,
+        reservation: &mut QuotaReservation,
         id: String,
         size: u64,
         kind: FileKind,
@@ -543,13 +570,23 @@ impl App {
             &access.channel,
             Some(kind.upload_direction()),
         )?;
-        Ok(self.store.complete_file(id, size, kind).await?)
+        let _op = self.quota.begin_op().await;
+        self.quota
+            .check_file_completion(reservation, size)
+            .map_err(files::Error::from)?;
+        self.store
+            .complete_file(id, size, kind)
+            .await
+            .map_err(files::Error::from)?;
+        self.quota.commit_file(reservation, size);
+        Ok(())
     }
     /// Commit an uploaded chat attachment (metadata + thumbnail) after checking
     /// that the uploader is still attached to the channel with `AttachFiles`.
     pub(crate) async fn finish_attachment(
         &self,
         access: &Access,
+        reservation: &mut QuotaReservation,
         id: String,
         size: u64,
         spec: files::AnalyzedAttachment,
@@ -564,7 +601,22 @@ impl App {
             &access.channel,
             Some(Direction::Attach),
         )?;
-        Ok(self.store.complete_attachment(id, size, spec).await?)
+        let thumbnail = spec
+            .thumbnail
+            .as_ref()
+            .map_or(0, |thumbnail| thumbnail.bytes.len() as u64);
+        let settings = self.hardening.read().unwrap().clone();
+        let _op = self.quota.begin_op().await;
+        self.quota
+            .check_attachment_completion(reservation, size, thumbnail, &settings)
+            .map_err(files::Error::from)?;
+        let entry = self
+            .store
+            .complete_attachment(id, size, spec)
+            .await
+            .map_err(files::Error::from)?;
+        self.quota.commit_attachment(reservation, size, thumbnail);
+        Ok(entry)
     }
     /// One maintenance pass: first finish pending (`ready=-1`) attachment
     /// deletions, then apply retention in bounded batches. Each batch commits a
@@ -588,7 +640,7 @@ impl App {
                     return Ok(());
                 }
                 if let Err(error) =
-                    files::purge_pending_attachment(&self.files, &self.store, id).await
+                    files::purge_pending_attachment(&self.files, &self.store, &self.quota, id).await
                 {
                     tracing::error!(%error, attachment = %short_id(id), "pending attachment cleanup failed; will retry");
                     failed = true;
@@ -616,7 +668,7 @@ impl App {
                     return Ok(());
                 }
                 if let Err(error) =
-                    files::purge_pending_attachment(&self.files, &self.store, id).await
+                    files::purge_pending_attachment(&self.files, &self.store, &self.quota, id).await
                 {
                     tracing::error!(%error, attachment = %short_id(id), "expired attachment cleanup failed; will retry");
                 }
@@ -648,7 +700,8 @@ async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) {
                 tokio::spawn(async move {
                     for id in deleted.attachments {
                         if let Err(error) =
-                            files::purge_pending_attachment(&app.files, &app.store, &id).await
+                            files::purge_pending_attachment(&app.files, &app.store, &app.quota, &id)
+                                .await
                         {
                             tracing::error!(%error, attachment = %short_id(&id), "temporary channel attachment cleanup failed; will retry");
                         }
@@ -869,13 +922,19 @@ async fn refresh_access(app: &App, hub: &Hub) -> Result<()> {
     }
     Ok(())
 }
-async fn publish_settings(app: &App, hub: &Hub) -> Result<()> {
-    let settings = ServerSettings {
+async fn current_settings(app: &App, hub: &Hub) -> Result<ServerSettings> {
+    let hardening = app.hardening.read().unwrap().clone();
+    Ok(ServerSettings {
         config: hub.server.clone(),
         limits: app.files.limits(),
         password_required: app.store.password_hash().await?.is_some(),
         chat: app.chat.read().unwrap().clone(),
-    };
+        usage: app.quota.usage(),
+        hardening,
+    })
+}
+async fn publish_settings(app: &App, hub: &Hub) -> Result<()> {
+    let settings = current_settings(app, hub).await?;
     for target in hub
         .sessions
         .values()
@@ -1682,12 +1741,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             let actor = AdminActor::Identity(session.member.read().unwrap().uid.clone());
             let hub = app.hub.lock().await;
             app.store.require_admin(actor).await?;
-            let settings = ServerSettings {
-                config: hub.server.clone(),
-                limits: app.files.limits(),
-                password_required: app.store.password_hash().await?.is_some(),
-                chat: app.chat.read().unwrap().clone(),
-            };
+            let settings = current_settings(app, &hub).await?;
             session.emit(Event::ServerSettings { request, settings });
         }
         Command::ClaimPrivilege { code, .. } => {
@@ -1875,6 +1929,14 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                 .as_deref()
                 .map(|raw| history::decode_history_cursor(raw, scope, db_channel.as_deref()))
                 .transpose()?;
+            let _history_permit = app
+                .history_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| anyhow::anyhow!("历史请求繁忙，请稍后重试"))?;
+            if !app.allow_history(&own.uid) {
+                bail!("历史请求过于频繁，请稍后再试");
+            }
             let candidates = app
                 .store
                 .history_messages(scope, db_channel.clone(), before, limit + 1)
@@ -2159,6 +2221,14 @@ async fn apply_management(
             app.history_notify.notify_one();
             notify(&hub);
         }
+        ManagementCommand::HardeningSettings { settings } => {
+            let hub = app.hub.lock().await;
+            app.store
+                .save_hardening_settings(actor, settings.clone())
+                .await?;
+            *app.hardening.write().unwrap() = settings;
+            publish_settings(app, &hub).await?;
+        }
         ManagementCommand::Channel { id, name, kind } => {
             let mut hub = app.hub.lock().await;
             app.store.channel(actor, id, name, kind).await?;
@@ -2267,7 +2337,8 @@ async fn apply_management(
             let mut cleanup_failed = false;
             for attachment in pending_attachments {
                 if let Err(error) =
-                    files::purge_pending_attachment(&app.files, &app.store, &attachment).await
+                    files::purge_pending_attachment(&app.files, &app.store, &app.quota, &attachment)
+                        .await
                 {
                     tracing::error!(%error, attachment = %short_id(&attachment), "deleted channel attachment cleanup failed; will retry");
                     cleanup_failed = true;

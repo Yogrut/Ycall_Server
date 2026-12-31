@@ -2,6 +2,8 @@
 
 2026-12-29 聊天记录持久化：通信库 **schema v17** 新增 `messages`、`attachment_thumbnails` 表与附件元数据列（`kind/mime/width/height/legacy`）。频道文字、服务器广播与附件消息（caption + 附件元数据）由服务端持久化，重启/换客户端后可按频道拉取。新增 WS `history`：频道只拉当前所在频道并要求 `ReadMessages`；服务器广播历史与实时同权（所有已认证）；按 `(created_at DESC, seq DESC)` 新→旧返回，游标向旧页翻，默认 50 条、最大 100 条、单页 `messages` 数组约 48 KiB 预算。实时 `text`/`server_text`/`attachment` 增加可选 `seq`、`created_at`；`Challenge.chat_history=true`。聊天附件默认上限 **25 MiB**（可配 1 KiB–1 GiB），只按内容识别 JPEG/PNG/GIF/WebP 图片、MP4/MOV/WebM 视频（不转码、不生成缩略图）与其余下载-only 小文件；图片由服务端生成 **512 px、去 EXIF** 缩略图并存入 SQLite，聊天图片 `/preview` 返回缩略图，原图下载保留原始字节（**原图下载可能含 EXIF**）；新增 `/api/ycall/attachments/{channel}/{id}/thumbnail`；超限与损坏/超尺寸图片拒绝并提示“请上传到频道文件”。文字默认长期保留，可选保留 N 天或每频道最近 N 条；附件默认保留 30 天（0=永久）；文字策略只清纯文字消息，附件消息按附件保留期整条清理（消息、caption、对象文件、缩略图一起删）。v16 旧附件标 `legacy=1`，不进历史、不自动清理。后台清理在启动、每 30 分钟与设置变更时运行，采用 `ready=-1` 两阶段删除，崩溃后启动恢复，不在事务内做文件 I/O，不阻塞聊天。显式删除频道级联清理其消息与全部附件并写 `delete_channel_history` 审计；临时频道自动清理其历史与新附件；频道文件仍阻止删除/自动清理。`ChatSettings` 存 `config.chat_settings`，经 `ServerSettings.chat` 下发、`manage.chat_settings` 保存并写审计；`YCALL_CHAT_*` 环境变量只在首次 v17 迁移且无设置行时作为默认值写入数据库，此后数据库保存值优先。**旧 Web 仍不兼容**；本轮严格只改服务端，未改 Web、客户端、ID 或语音协议。升级前先停服并成套备份数据库、`.files`、`.tls`；旧二进制不能打开 v17 库。详见下方“聊天记录与附件保留（2026-12-29，schema v17）”。
 
+2026-12-31 配额与防滥用：通信库 **schema v18**（不新建表/列，仅新增 `config.hardening_settings` 与版本标记，并做一次默认权限迁移）。新增全局存储配额（默认 **2 GiB**，0=关）、磁盘剩余保护（默认 **512 MiB**，0=关）、每用户同时传输数（上传+下载/预览合计，默认 **2**，0=关，最大 4）与传输总时长上限（默认 **30 分钟**，0=关），文字限流改为可配（默认仍突发 5/每秒 2）；固定上限：每频道 **2000** 个频道文件、**5000** 个附件、每用户 **20** 个未发布附件、每用户 **8** 个下载票据，历史拉取突发 **10**/每秒 **2** 页/并发 **4**，图片分析并发 **2**；全局传输槽仍为 **4**。占用统计覆盖 `<db>.files/` 对象（含待删 `ready=-1`、崩溃残留、未索引对象与 legacy 附件）及 SQLite 缩略图；采用进程内实时预留、启动时物理校准、每 5 分钟元数据对账，失败/超时/断线/启动时清理 `.part` 半成品；空闲 **30 秒**无进展中止上传与下载，另加可配总时长上限。配额/记录数超限返回 **409**，磁盘阈值/写满/未校准返回 **507**（文案区分），并发/限流/票据满返回 **429**；消息与历史 WS 限流仍为 `Result ok=false` 中文提示。**默认权限**：新库 `server-guests` 仅 `BASIC`（`ViewChannel`、`Subscribe`、`JoinVoice`、`ReadMessages`、`ListFiles`，不含 `Text`/`Download`/`Upload`/`AttachFiles`）；老库仅当 `server-guests` 仍恰好等于旧标准 `BASIC+Download+Text` 时降为 BASIC，其他组、管理员与自定义 guest 不动，事务内写 `guest_default_permissions` 审计。设置存 `config.hardening_settings`，经 `ServerSettings.hardening/usage` 暴露、`manage.hardening_settings` 保存并写 `hardening_settings` 审计；6 个 `YCALL_QUOTA_*`/`YCALL_TRANSFER_*`/`YCALL_MESSAGE_RATE_*` 环境变量只在首次 v18 迁移且无设置行时播种。**地址日志不再记录源端口**（IPv4 仅 `/16` 前缀、IPv6 仅 `/32` 前缀），`session_open` 保留昵称与短 UID；新增配额日志只含数值、短 ID 与粗分类错误类别。旧二进制不能打开 v18 库；升级前须停服并成套备份数据库、`.files`、`.tls`，回滚只能恢复升级前配套备份。详见下方“配额与防滥用（2026-12-31，schema v18）”。
+
 2026-12-28 权限补全与附件修复：新增频道作用域能力 **`AttachFiles`**（`attach_files`，能力总数 34→35）。消息附件的限额查询、上传、发布需要 **`Text` + `AttachFiles`**；频道文件仍只由 `Upload` 控制；附件读取/预览/下载仍由 `ReadMessages` 控制。默认组 `server-guests` 补 `Text`（新用户可发文字、读消息、下载）；`Upload`、`AttachFiles` 默认仍关闭；管理员组与首次启动管理员保持 `ALL`。通信库 **schema v16** 只追加不删除：`server-guests` 加 `Text`；已有含 `Text` 的组加 `AttachFiles`（保持原有发附件能力，保留退役能力原始值）；`channel-guests` 仍只有 `Speak`；自定义默认组不覆盖。同一附件重复发布返回失败且不广播；附件上传/下载/预览纳入与频道文件共用的全服限速器（默认仍为 0 不限速）。文字消息长度上限保持 4000 UTF-8 字节，新增按 UID 令牌桶限流（突发 5 条、持续 2 条/秒，覆盖频道文字、服务器广播、附件发布，管理员同样受限；超限返回失败、不广播、不断开）。**旧 Web 与本版本不兼容**：旧 Web 严格校验 34 项能力白名单，管理员或任何含 `attach_files` 的用户会被其拒绝连接，必须使用同步更新后的 Web/客户端；本轮严格只改服务端，未改 Web。升级前必须先停服并成套备份数据库、`.files` 与 `.tls`；旧二进制不能打开 v16 库。语音/媒体协议未改。详见下方“权限与附件（2026-12-28，schema v16）”。
 
 2026-12-28 默认端口调整：仓库公开默认改为控制与文件 TCP **21847**、语音 UDP **27613**、仅本机回环的健康检查 TCP **29158**（health 默认仍不监听；Dockerfile/Compose 示例只启用容器内回环）。**默认端口是公开值，部署时必须换成自己选择的非常用端口**，并同步配置来源、Compose 映射与防火墙；客户端不写端口时按 21847 连接。详见下方“TLS 服务端”“分别构建与运行”“Compose”。
@@ -101,7 +103,7 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 | 管理员 | `ALL`（现 35 项，自动包含 `AttachFiles`） |
 
 - 消息附件**不要求 `Upload`**；频道文件上传仍只要求 `Upload`，不能靠 `Upload` 发送消息附件。`Command::Attachment` 发布前同时复核 `Text` 与 `AttachFiles`，空 caption 仍允许但仍需两项能力。
-- 默认（fresh 库与标准升级库）：`server-guests = BASIC + Download + Text`，`channel-guests = [Speak]`，`server-members = []`，`channel-members = BASIC`，`channel-creators` 不变；默认组仍为 `server-guests / channel-guests / channel-creators`。新用户因此可发文字、读消息、下载、发言，但 **`Upload` 与 `AttachFiles` 默认关闭**。
+- **v18 起的默认**（fresh 库与标准升级库）：`server-guests = BASIC`，即 `ViewChannel`、`Subscribe`、`JoinVoice`、`ReadMessages`、`ListFiles`，**不含 `Text`、`Download`、`Upload`、`AttachFiles` 或 `DeleteFiles`**；`channel-guests = [Speak]`，`server-members = []`，`channel-members = BASIC`，`channel-creators` 不变；默认组仍为 `server-guests / channel-guests / channel-creators`。新用户因此可进入语音频道、读消息/历史与列文件，但发文字、下载文件、上传频道文件和发送附件均需管理员显式授予。v16/v17 标准库曾是 `BASIC + Download + Text`；v18 只在 `server-guests` 仍恰好等于该旧标准集合时将其降为 `BASIC`，自定义组与其他组不动，详见“配额与防滥用（2026-12-31，schema v18）”。`Upload` 与 `AttachFiles` 默认仍关闭。
 - 管理员组 `server-administrators` 存储行不被迁移改写，读取时仍按 `ALL` 覆盖；`init-admin` 与首次权限码领取产生/提升的管理员（`identities.admin=1`）不依赖组，继续拥有全部权限，不受默认组调整影响。
 
 ### v16 迁移规则
@@ -127,15 +129,15 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 ### 消息长度与限流
 
 - 频道文字、服务器广播、附件 caption 继续使用 **4000 UTF-8 字节**上限；频道/服务器文字要求非空白，caption 允许空。v16 本身不新增消息持久化/历史；v17 起消息持久化并支持历史（见下节“聊天记录与附件保留（2026-12-29，schema v17）”），限流与长度规则继续适用。
-- 新增**按 UID 的令牌桶**：突发 **5 条**，持续 **2 条/秒**。消息通过长度/权限校验后、实际广播或发布前扣 1 个令牌；之后数据库拒绝的重复发布等不退还令牌，长度/权限失败的请求不消耗令牌。重启重置、不落库、本轮为服务端常量，不新增设置页。覆盖频道文字、服务器广播和附件发布，三类共享同一桶；跨连接、跨频道、重连共享；**管理员同样受限**，管理命令、语音和文件传输不占该桶。
+- **按 UID 的令牌桶**：默认突发 **5 条**、持续 **2 条/秒**；v18 起突发与速率可经 `HardeningSettings.message_rate`（`manage.hardening_settings` 或首次 v18 环境变量 `YCALL_MESSAGE_RATE_BURST` / `YCALL_MESSAGE_RATE_PER_SECOND`，范围各 1–100）配置，管理员同样受限。消息通过长度/权限校验后、实际广播或发布前扣 1 个令牌；之后数据库拒绝的重复发布等不退还令牌，长度/权限失败的请求不消耗令牌。重启重置、不落库、不持久化。覆盖频道文字、服务器广播和附件发布，三类共享同一桶；跨连接、跨频道、重连共享；管理命令、语音和文件传输不占该桶。v18 起令牌桶只淘汰空闲 ≥60 秒的桶，表满且无空闲桶时新 UID 请求 fail-closed 拒绝（不淘汰活跃桶）；降低突发配置会立即 clamp 已有桶。**每 UID 限流只降低噪声，不抗刷新身份（Sybil）**，开放准入服务应配合密码准入或其他外层限制。
 - 超限返回 `Result ok=false`（“发送过于频繁，请稍后再试”），**不广播、不发布、不断开连接**；现有每连接 `commands_per_second`（默认 100）的防洪断连逻辑保持不变。各类失败（超限、重复发布、权限或格式不符）都不产生消息事件。
 
 ### 附件单次发布与带宽
 
 - 同一附件只能发布一次：`publish_attachment` 仅接受 `published=0` 且 `ready=1` 的记录；重复发布返回失败，**不重复广播 `Event::Attachment`**，也不产生单独文字事件或把已发布标记回滚。未发布附件之后条件满足仍可正常发布。
-- 消息附件的上传与频道文件共用全服 `upload_bps` 限速器；附件下载和预览与频道文件共用 `download_bps` 限速器；两方向仍各为全服务合计、最多 4 个传输名额、16 KiB 分块、相同超时/取消规则。默认带宽仍为 **0（不限速）**；管理员设置非零后附件才实际受限。
+- 消息附件的上传与频道文件共用全服 `upload_bps` 限速器；附件下载和预览与频道文件共用 `download_bps` 限速器；两方向仍各为全服务合计、最多 **4** 个全局传输名额、16 KiB 分块、相同超时/取消规则。v18 起另有限制：每用户同时传输数（上传 + 下载/原图预览合计）默认 **2**（0=不限，最大 4，上传与下载共享同一 UID 预算），单次传输总时长默认 **30 分钟**（0=不限），空闲 **30 秒**无进展即中止（上传与下载都适用）；超限/并发返回 **429**（全局或每用户名额满均为 429，文案区分）；下载票据每用户最多 **8** 个。默认带宽仍为 **0（不限速）**；管理员设置非零后附件才实际受限。
 - `GET /api/ycall/attachments/{channel}` 返回实际配置的 `upload_bps`/`download_bps`；v16 时附件 `max_bytes` 固定为 8 MiB，**v17 起改由 `ChatSettings.attachment_max_bytes` 控制（默认 25 MiB）**，仍不受频道文件单文件上限影响。
-- v16 时尚未做附件删除/清理/GC、磁盘总配额、消息持久化与历史、附件 Range/断线续传；v17 已补上消息持久化/历史、缩略图、保留清理与崩溃恢复；磁盘总配额、附件 Range/断线续传、全文搜索仍不做。`Upload` 与 `AttachFiles` 默认仍保持关闭，由管理员按需授予（管理员与首次启动管理员为 `ALL`）。
+- v16 时尚未做附件删除/清理/GC、磁盘总配额、消息持久化与历史、附件 Range/断线续传；v17 已补上消息持久化/历史、缩略图、保留清理与崩溃恢复；**v18 已补总配额/磁盘剩余保护/每用户传输并发/传输总时长**；附件 Range/断线续传、全文搜索仍不做。`Upload` 与 `AttachFiles` 默认仍保持关闭，由管理员按需授予（管理员与首次启动管理员为 `ALL`）；v18 起 `server-guests` 也不再默认授予 `Text` 与 `Download`。
 
 ## 聊天记录与附件保留（2026-12-29，schema v17）
 
@@ -175,7 +177,7 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 
 ### 文字/附件保留策略、后台清理与崩溃恢复
 
-- `ChatSettings` JSON：`{"attachment_max_bytes":26214400,"text_retention":{"mode":"keep"}|{"mode":"days","days":N}|{"mode":"recent_per_channel","limit":N},"attachment_retention_days":30}`。文字默认 `keep`（长期保留）；`days` 允许 1–3650；`recent_per_channel` 的 `limit` 允许 1–1,000,000。附件默认保留 **30 天**；`attachment_retention_days=0` 表示**永久保留**。磁盘容量由部署人自行评估。
+- `ChatSettings` JSON：`{"attachment_max_bytes":26214400,"text_retention":{"mode":"keep"}|{"mode":"days","days":N}|{"mode":"recent_per_channel","limit":N},"attachment_retention_days":30}`。文字默认 `keep`（长期保留）；`days` 允许 1–3650；`recent_per_channel` 的 `limit` 允许 1–1,000,000。附件默认保留 **30 天**；`attachment_retention_days=0` 表示**永久保留**。v18 起总配额默认 **2 GiB**、磁盘剩余保护默认 **512 MiB**（0 均可关闭），由 `HardeningSettings.quota` 管理、`ServerSettings.usage` 只读展示；部署仍应按磁盘与备份策略评估并调整容量。
 - **文字策略只清纯文字消息**（`attachment_id IS NULL`）：频道文字与服务器广播都适用；服务器广播按**单一 server 流**应用 `days` 或“最近 N 条”，频道按各自频道应用。**附件消息只按附件保留期整体清理**：到期删除整条消息（含 caption）、附件对象与缩略图；不受文字保留策略提前删除，也不计入“最近 N 条”的文字计数。默认文字不自动删除、附件 30 天到期。
 - 时间以服务端 `created_at` 判定：`days` 条件为 `created_at < now - N*86400*1000`（毫秒）；附件未发布宽限按上传完成时间 `created`（Unix 秒）判定。**v17 新上传但从未发布的附件**（`legacy=0, ready=1, published=0`）超过 **24 小时**自动回收；v16 `legacy=1` 附件不参与任何自动清理。频道文件表 `files` 不受消息/附件保留策略影响。
 - 清理任务由服务进程后台执行：启动时立即跑一轮，之后每 **30 分钟**一次；管理员保存 `ChatSettings` 后立即唤醒。每批最多 100 行：短事务标记/删消息，文件删除与缩略图/附件行删除在事务外按批执行，批次间让出调度；不持有会话锁，不阻塞聊天/语音/历史读取。测试可直接调用 `App::maintain_history()` 或 `spawn_history_task`。
@@ -185,8 +187,8 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
   3. **事务 B**：删除 `attachment_thumbnails`、`messages` 的残留引用与 `attachments` 行（仅 `ready<=0`）。
   - 崩溃/失败位置：事务 A 前崩溃→消息和文件都在，下轮重试；A 后文件未删→重启 `Files::open` 或下一轮维护继续删；文件已删而 B 未提交或对象已缺失→重启/维护发现对象不存在并删行；文件删除持续失败（占用/权限）→`ready=-1` 行保留并记录日志，后续重试，不会失去追踪；上传中崩溃→`ready=0` 行与半成品由启动恢复清理；发布是“`published=1` + 插入消息”单事务，不会出现已发布无消息或有消息无附件。启动还清理孤立缩略图并修复悬空附件消息引用。
   - 不清空消息时发送“删除事件”；客户端下次拉历史/刷新会看到已清理结果。正在传输的对象通过取消令牌中止（已发出的字节无法收回）。
-- 磁盘满：上传/完成事务遇到 SQLite FULL 或 OS 写满时，HTTP 返回 **507** 与“服务器存储空间不足，文件未保存”；`complete_attachment` 事务回滚，附件不 `ready`，上传错误路径删除对象/丢弃 `ready=0` 行（若清理也失败，行留给启动恢复），不写消息不广播。发送文字失败返回“服务器存储空间不足，消息未保存”；发布附件失败返回“服务器存储空间不足，附件消息未保存”，附件保持 `ready=1,published=0`、不广播。清理批次遇 DB FULL 回滚并留待下轮；文件删除失败保持 `ready=-1`。**本轮不实现磁盘总配额**；将来可按 `files.size` + `attachments.size` + 缩略图 bytes + 进行中预留计算，配合现有删除/回收路径释放，上传前拒绝与磁盘满兜底可区分。
-- 不做：全文搜索、磁盘配额、消息编辑/撤回/已读/表情/E2EE、视频转码/缩略图、附件 Range/边下边播、客户端 `client_id` 幂等、客户端/Web 历史与设置界面。服务端消息为明文存储（SQLite 与备份），管理员或拥有磁盘者可读，不是端到端加密。
+- 磁盘满：上传/完成事务遇到 SQLite FULL 或 OS 写满时，HTTP 返回 **507** 与“服务器存储空间不足，文件未保存”；`complete_attachment` 事务回滚，附件不 `ready`，上传错误路径删除对象/丢弃 `ready=0` 行（若清理也失败，行留给启动恢复），不写消息不广播。发送文字失败返回“服务器存储空间不足，消息未保存”；发布附件失败返回“服务器存储空间不足，附件消息未保存”，附件保持 `ready=1,published=0`、不广播。清理批次遇 DB FULL 回滚并留待下轮；文件删除失败保持 `ready=-1`。v17 当时尚未实现磁盘总配额；**v18 已实现**总配额与磁盘剩余保护：配额不足为 **409**，磁盘剩余低于阈值/探测失败/未校准为 **507**（文案与真正写满区分），真正写满仍沿用本条 **507** 文案；详见“配额与防滥用（2026-12-31，schema v18）”。
+- 不做：全文搜索、消息编辑/撤回/已读/表情/E2EE、视频转码/缩略图、附件 Range/边下边播、客户端 `client_id` 幂等、客户端/Web 历史与设置界面；v18 不做每用户上传速率/每日上限、身份总数上限、HTTP 全局在途请求上限、每 IP 消息/上传预算。服务端消息为明文存储（SQLite 与备份），管理员或拥有磁盘者可读，不是端到端加密。
 
 ### 频道删除与临时频道清理
 
@@ -216,6 +218,100 @@ Web 音频设置显示当前轨道的实际采样率、声道与 NS/AEC/AGC；�
 2. 用 v17 二进制启动一次，事务内自动升级：检查 `user_version=17`、v16 旧附件 `legacy=1`、`messages` 空、频道文件与旧附件仍可下载、权限/管理员/频道正常；启动日志只输出 TLS 指纹，不打印消息正文或附件名。
 3. 回滚只能恢复升级前同一套数据库 + `.files` + `.tls` 备份；v17 库不能由 v16/旧二进制打开，不要改 `user_version`、不要删除消息/附件数据来强行降级。
 4. **旧 Web 与本版本不兼容**的既有事实继续（v16 起旧 Web 已因能力白名单被拒绝）；v17 未改 Web，因此暂无历史记录界面/设置页，管理员可通过管理协议或首次环境变量配置。旧客户端/旧 Web 不识别 `Challenge.chat_history`/`history`/`ChatSettings.chat` 时不会获得历史功能；实时消息仅增加加法字段，但是否忽略未知字段未在本轮逐一验证。升级仍需同步更新客户端/Web 后再启用界面。
+
+## 配额与防滥用（2026-12-31，schema v18）
+
+v18 只改服务端，不改语音协议、客户端、Web 或 ID。通信库从 17 升到 18：**不新建表/列**，只新增 `config.hardening_settings`、写入版本 18，并在同一事务内按需收窄默认访客权限。预留与限流状态都在内存中；重启或崩溃后的对象状态由启动校准与现有 `ready=-1`/`ready=0` 恢复流程重建。
+
+### 可配设置与固定上限
+
+`HardeningSettings`（存 `config.hardening_settings`，经 `ServerSettings.hardening` 下发；`ServerSettings.usage` 为只读快照）：
+
+```json
+{
+  "quota": {"max_total_bytes": 2147483648, "min_free_bytes": 536870912},
+  "transfers": {"max_per_user": 2, "max_duration_seconds": 1800},
+  "message_rate": {"burst": 5, "per_second": 2}
+}
+```
+
+| 字段 | 默认 | 语义与范围 |
+|---|---:|---|
+| `quota.max_total_bytes` | 2 GiB（2,147,483,648） | 全局总配额；`0`=关闭；否则 1..=9,007,199,254,740,991 |
+| `quota.min_free_bytes` | 512 MiB（536,870,912） | 数据卷可用空间保护阈值；`0`=关闭；0..=安全整数 |
+| `transfers.max_per_user` | 2 | 每 UID 同时传输数（上传 + 下载/原图预览合计）；`0`=不限；1..=4（全局传输槽固定 4） |
+| `transfers.max_duration_seconds` | 1800（30 分钟） | 单次上传/下载总时长上限；`0`=不限；1..=86400 秒 |
+| `message_rate.burst` | 5 | 每 UID 文字/服务器广播/附件发布会话令牌桶突发；1..=100 |
+| `message_rate.per_second` | 2 | 每 UID 每秒补充令牌数；1..=100 |
+
+管理员通过新增管理命令 `manage.hardening_settings {settings}` 保存；校验成功才写 DB、更新缓存、向管理员推送 `ServerSettings` 并写 `audit`（action=`hardening_settings`，target=`server`）；失败无任何变更。设置热生效：配额/磁盘阈值用于下一次预检与附件完成投影，传输并发/时长用于下一次传输，文字令牌桶下一次发送即按新 burst 限幅并补充。`ServerSettings.usage` 字段：`used_bytes`、`reserved_bytes`、`channel_files_bytes`、`attachments_bytes`、`thumbnails_bytes`、`unreferenced_bytes`、`disk_free_bytes`（探测失败为 `null`）。
+
+其余上限为**固定常量，不提供管理/环境配置**：
+
+| 固定上限 | 值 |
+|---|---:|
+| 每频道频道文件记录数（含 `ready=0/1/-1`，0 字节也计数） | 2000 |
+| 每频道附件记录数（含全部状态） | 5000 |
+| 每用户未发布附件数（`owner=uid AND published=0`，含上传中与待清理） | 20 |
+| 每用户下载票据数（另有全服 40 个、30 秒一次性票据） | 8 |
+| 历史拉取令牌桶 | 突发 10 页、2 页/秒 |
+| 全服历史并发 | 4 |
+| 全服图片分析/缩略图并发（非图片附件不占） | 2 |
+| 全局传输槽（上传、下载、预览、文件夹/删除文件操作） | 4 |
+| UUID 令牌桶表容量 / 空闲回收阈值 | 1024 / 60 秒 |
+| 传输空闲中止 | 30 秒（上传接收与下载消费都适用） |
+
+**不做**：每用户上传速率/每日上传字节、身份总数上限、HTTP 全局在途请求上限、每 IP 消息/上传预算、附件 Range/断线续传、全文搜索。
+
+### 配额统计、预留、校准与对账
+
+- 计入总配额的持久占用：`<db>.files/` 中所有普通对象文件（频道文件、聊天附件原图，含 `ready=1/-1`、legacy v16、上传中对象与未索引残留；排除 `.lock`）加上 SQLite `attachment_thumbnails.bytes` 的逻辑字节。SQLite 页、TLS、备份、日志不计入，由磁盘剩余保护兜底。
+- 上传在读取 body 前按声明大小原子预留：有 `Content-Length` 用其值；无 `Content-Length` 的流式上传按该类型单文件上限预留，完成时按实际字节结算并释放差额。预检顺序为先总配额（409）后磁盘阈值（507）。磁盘阈值保守公式为 `free_now >= min_free_bytes + reserved_bytes + declared`；附件完成前再按 `原图实际 + 缩略图 T` 做投影校验，不足则 409 并清理，不提交 DB/缩略图。缩略图 T 的投影与提交在同一串行区完成，等价于额外预留 T，不让并发上传在检查与提交之间插队。
+- 配额协调器为单进程内存状态（`.files/.lock` 保证单写者）；所有“检查 + 修改 DB 的行/完成/删除 + 结算”都在配额串行区完成，对账不会覆盖已完成但尚未结算的变更。预留 RAII 在普通失败/取消/超时/断线/panic 清理成功后释放；对象或 `ready=0` 行清理失败时保留预留（保守占用），由启动校准回收。
+- 上传临时写 `<id>.part`，完整写入并 fsync 后原子重命名为最终对象，再提交数据库；失败、超时、断线、权限撤销、取消、panic 都删除 `.part`/最终对象并丢弃未完成行。启动时 `Files::open` 清理所有 `ready<=0` 行对应的对象与 `.part`，并清扫无主 `.part`；随后做**物理校准**：扫描对象目录 + 读取 DB 元数据，物理多余部分记为 `unreferenced_bytes`（不自动删除未知对象），DB 多于物理时按 DB 保守计入。启动校准或上传预检的磁盘探测失败均 fail-closed：**拒绝新上传，但控制连接、语音、文字、历史等继续**；每 5 分钟后台对账重新读取持久元数据并保留活跃预留；若启动校准失败，该任务会重试完整物理校准，成功前上传保持关闭。
+- 清理任务删除成功的路径在确认对象/行都删除后释放对应配额；仅标记 `ready=-1` 不释放。频道文件/附件删除、保留期清理、临时频道清理、显式删频道共用同一套释放逻辑；删除失败保持占用并在重试/重启后修正。
+- 管理员保存的配额调低不会删除或追溯拒绝已有数据；`used+reserved` 已超限时只是新上传被拒绝，管理员可清理或调高配额。旧库升级若现有用量已超过新的 2 GiB 默认值，迁移不会失败或删除数据，仅拒绝新上传。
+- 磁盘可用空间探测直接使用 Cargo.lock 中已有的 `windows-sys 0.61.2`（Windows `GetDiskFreeSpaceExW`）与 `libc 0.2.190`（Unix `statvfs`），仅作为目标平台直接依赖，不新增下载包、不调用外部命令；二者许可证均为 **MIT OR Apache-2.0**。未引入 GPL 代码或外部软件实现。
+
+### 传输并发、超时与错误码
+
+- 每 UID 同时传输数覆盖频道文件/附件上传与频道文件/附件原图的下载、预览；新图片缩略图从 SQLite 返回、不占传输名额，也不占下载票据。上传与下载共享同一 UID 预算；不同 UID 各自计算。全局仍固定 4 个槽。每用户名额满、全局名额满、图片分析并发满、票据满均返回 HTTP **429**（中文提示区分），不再返回旧的文件繁忙 503；数据库 `通信存储繁忙` 仍为 503。
+- 上传/下载空闲 **30 秒**无进展中止；另可配置绝对总时长上限（默认 30 分钟）。上传超时返回 **408**（空闲“上传接收超时”/总时长“上传时间过长，已取消”）；下载在响应流开始后无法更改 HTTP 状态，超时/取消会截断响应流并释放名额与预留。限速器等待计入总时长，但上传限速等待不算“接收空闲”；下载 30 秒不消费仍中止。
+- 上传返回文件 JSON 或错误中文：配额/记录数 **409**，磁盘阈值 **507**（“服务器磁盘剩余空间不足…”）、探测失败/未校准 **507**（各自文案），真正 SQLite/OS 写满沿用 **507**“服务器存储空间不足，文件未保存”；并发/限流 **429**。下载/预览沿用既有权限、票据 30 秒、单文件与预览限制。
+
+### 默认权限（v18 迁移）与固定速率限制
+
+- 新库 `server-guests` 种子为 **`BASIC` = `ViewChannel` + `Subscribe` + `JoinVoice` + `ReadMessages` + `ListFiles`**；`channel-guests = [Speak]`；不含 `Text`、`Download`、`Upload`、`AttachFiles`、`DeleteFiles`。管理员与首次领取的管理员仍为 `ALL`。
+- 老库迁移只在 `server-guests` 原始能力集合**仍恰好等于旧标准集合 `BASIC + Download + Text`**（按集合比较，允许顺序不同）时，将其改为 `BASIC`；其他组（即使能力相同）、`channel-guests`、`channel-creators`、自定义 `server-guests`、`permission_defaults`、组成员关系、管理员身份与管理员组存储行均不改。迁移与设置播种同一事务，失败整体回滚、版本停在 17；成功时写审计 `actor=migration, action=guest_default_permissions, target=server-guests`。新库种子收窄也写同一审计。自定义/未知能力/畸形 JSON 不被猜测或改写。
+- 文字限流仍按 UID 令牌桶（覆盖频道文字、服务器广播、附件发布，管理员同限），默认 5/2 可配；超限仍 `Result ok=false`（“发送过于频繁，请稍后再试”），不广播不断开。历史拉取新增每 UID 桶（固定突发 10、2 页/秒）与全服并发 4；频繁返回 `Result ok=false`“历史请求过于频繁，请稍后再试”，并发满“历史请求繁忙，请稍后重试”，不断开、不产生 `Event::History`；权限/参数/游标校验失败不消耗令牌。图片解码/缩略图编码使用固定并发 2，占满时图片附件返回 429“图片处理繁忙，请稍后重试”；普通文件/视频附件不占该信号量。
+- 令牌桶只回收空闲 ≥60 秒的桶；表满（1024 个活跃桶）且无空闲桶时，新 UID 请求被拒绝而不是淘汰活跃桶。**每 UID 限流不抗刷新身份（Sybil）**：开放准入下新身份天然拥有新桶，仅为降噪与公平保护；需要更强边界时应改用准入密码或外层每 IP/网关限制（本轮未加每 IP 预算）。
+
+### 日志与隐私
+
+- 客户端地址脱敏为 IPv4 `/16` 前缀（`a.b.*.*`）或 IPv6 `/32` 前缀，**去掉源端口**；`session_open` 保留昵称与 UID 前 8 位。消息正文、caption、用户文件名、会话令牌、公钥/签名、密码/频道密码、完整 UID 与完整地址不写入日志；新配额/清理/校准日志只输出字节数、数量、短对象 ID、短 UID 与粗分类错误类别（`io`/`database`/`permission`/`other`），限流拒绝不逐条刷日志。
+- 现有 `observability` 单测、控制日志脱敏测试与新增日志隐私测试（唯一正文、文件名、令牌、完整 UID、地址与数据库路径均不得出现在捕获日志中）覆盖。
+
+### 环境变量、v18 升级与回滚
+
+以下 6 个变量只在**首次 v18 迁移且数据库尚无 `hardening_settings` 行**时读取并写入（全新库首次启动同样适用）；已有行后数据库值始终优先，修改/删除环境变量不再覆盖。空白视为未设置；解析或范围错误使 v18 迁移整体回滚（版本留在 17，不播种设置、不改权限、不写审计）。`YCALL_CHAT_*` 的首次 v17 规则保持不变。
+
+| 环境变量 | 默认 | 范围 |
+|---|---:|---|
+| `YCALL_QUOTA_MAX_TOTAL_BYTES` | `2147483648`（2 GiB） | 0 或 1..=9007199254740991 |
+| `YCALL_QUOTA_MIN_FREE_BYTES` | `536870912`（512 MiB） | 0..=9007199254740991 |
+| `YCALL_TRANSFER_MAX_PER_USER` | `2` | 0..=4 |
+| `YCALL_TRANSFER_MAX_DURATION_SECONDS` | `1800` | 0 或 1..=86400 |
+| `YCALL_MESSAGE_RATE_BURST` | `5` | 1..=100 |
+| `YCALL_MESSAGE_RATE_PER_SECOND` | `2` | 1..=100 |
+
+升级步骤：
+
+1. 停服并用 `ycall-server backup <不存在的新路径>` 成套备份数据库、`<db>.files`、`<db>.tls`；确认备份可读。v18 新增数据只有 config 行、审计行和权限组改值，恢复后启动校准会重建内存用量。
+2. 如要非默认配额/速率，在首次 v18 启动前设置上述环境变量；用新二进制启动一次，确认 `user_version=18`、`hardening_settings` 行存在、现有频道/文件/消息/附件/权限/管理员完好。若环境变量非法，启动失败且库仍为 17，修正后重试；不要手工改版本号。
+3. 升级后旧标准 `server-guests` 会被降为 BASIC 并写审计；自定义组、其他组和管理员不变。检查管理员仍可管理，普通用户按需授予 `Text`/`Download`/`Upload`/`AttachFiles`。
+4. **回滚只能恢复升级前同一套数据库 + `.files` + `.tls` 备份**；v18 库会被旧二进制按版本保护拒绝打开，不要只回退数据库、改 `user_version` 或删除数据。恢复后启动会清理遗留 `ready<=0` 行并重新物理校准配额。
+
+测试：`hardening`（配额预留/摊销/缩略图投影/507/超时/并发/记录数/票据/历史与图片并发/对账）、`permission_migration`、`hardening_env` 及既有 `files`/`control`/`chat_*` 回归；迁移/回滚夹具覆盖 v17→v18、非法环境变量回滚、标准/自定义 guest 与管理员不变、设置审计与重启保留、备份恢复。2026-12-31 实施验证：`cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 通过；`cargo test --offline` **227 passed, 0 failed, 1 ignored**（被忽略项为已有的显式 20 客户端/4 发送者/10 秒本机媒体负载测量）；临时目录真实服务端启动烟雾测试输出 `quota_calibrated` 与 TLS 指纹并保持运行；`export-types` 已确认导出 `HardeningSettings`、`StorageUsage`、`QuotaSettings`、`TransferSettings`、`MessageRateSettings` 与更新后的 `ManagementCommand`/`ServerSettings`。测试仅使用临时数据库、临时目录与合成文本/图片，不连接真实部署。
 
 ## 通信管理员与一次性领取码
 
@@ -254,10 +350,10 @@ ycall-server backup /不存在的新路径/ycall.sqlite3
 - recover-identity 持久恢复/新增指定公钥的通信管理员身份、解除该身份封禁并恢复业务权限；UID 不变，作废未领取码，其他身份/管理员/频道/文件保留，重新启动并连接后生效。不是临时环境覆盖，也不修改 ID 账号。
 - revoke-privilege-code 明确作废旧码并保留签发标记，重启不发码。recover-privilege-code 仅在尚无通信管理员时生成新码并永久作废旧码；已有管理员时拒绝，身份遗失应使用 recover-identity。
 - init-admin 仅用于首次公钥管理员初始化，存在管理员时拒绝替换。服务器准入密码与通信管理员身份分开管理，设置密码交互输入两次，新设或修改限 5–12 位数字或英文字母，可混合；已有密码继续按原哈希验证，不强制重置。
-- 备份前停止服务，目标数据库及同名 `.files`、`.tls` 目录必须不存在；保留通信数据库、已完成文件与 TLS 身份为一组。v17 起数据库备份自动包含消息历史 `messages`、附件元数据与 `attachment_thumbnails`，对象目录继续包含 `ready=1` 的频道文件/消息附件；`ready=-1` 待删附件不复制对象，恢复后由启动恢复清行。恢复顺序：把备份数据库与同名 `.files`、`.tls` 放到同一目标前缀，确保私钥权限 0600（Unix），再启动；缺任一项将按不完整/损坏身份拒绝启动。ID 原账号库、原 master.key 另行配套备份。禁止删除数据“重置”或为通过升级更换身份/密钥。v17 库不能由旧二进制打开，回滚只恢复升级前成套备份。
+- 备份前停止服务，目标数据库及同名 `.files`、`.tls` 目录必须不存在；保留通信数据库、已完成文件与 TLS 身份为一组。v17 起数据库备份自动包含消息历史 `messages`、附件元数据与 `attachment_thumbnails`，v18 起还自动包含 `hardening_settings` 与默认权限迁移审计行；对象目录继续包含 `ready=1` 的频道文件/消息附件；`ready=-1` 待删附件不复制对象，恢复后由启动恢复清行。恢复顺序：把备份数据库与同名 `.files`、`.tls` 放到同一目标前缀，确保私钥权限 0600（Unix），再启动；缺任一项将按不完整/损坏身份拒绝启动。ID 原账号库、原 master.key 另行配套备份。禁止删除数据“重置”或为通过升级更换身份/密钥。v17/v18 库不能由旧二进制打开，回滚只恢复升级前成套备份；v18 恢复后启动重新做配额物理校准。
 - `show-tls-fingerprint` 读取现有 `<db>.tls/` 并只输出启动同款指纹行；`renew-tls-cert` 仅在现有 key/cert 对通过校验时同 key 续签，不更换钥匙、不改变 SPKI；任何 key/cert 缺失、损坏或失配都拒绝，不自动修复，需先从备份恢复（或显式放弃旧身份重新生成新 pin）。首次启动前没有身份可显示，不能靠该命令生成新身份。私钥/证书文件损坏或失配时服务 fail closed。
 
-端口、证书、数据路径及进程资源上限由部署配置/Compose/主机管理。服务健康只使用回环 `YCALL_HEALTH_BIND` 的 `/api/ycall/health`（明文、最小 `{"status":"ok"}`）；启动日志只输出 TLS 已启用与 SPKI 指纹，不打 IP、端口或私钥；其余日志由主机/容器收集。详细媒体计数保留为进程内诊断接口和负载夹具，不重建管理 HTTP 路由。客户端业务设置继续受人数 20、防洪及文件传输的服务端硬上限约束。已接受的控制操作由工作任务持有至结束，断线/超时须先核对结果，不自动重复提交。
+端口、证书、数据路径及进程资源上限由部署配置/Compose/主机管理。服务健康只使用回环 `YCALL_HEALTH_BIND` 的 `/api/ycall/health`（明文、最小 `{"status":"ok"}`）；启动日志只输出 TLS 已启用与 SPKI 指纹，不打 IP、端口或私钥；其余日志由主机/容器收集。详细媒体计数保留为进程内诊断接口和负载夹具，不重建管理 HTTP 路由。客户端业务设置继续受人数 20、防洪及文件传输的服务端硬上限约束（v18 起另见配额与防滥用：总配额、磁盘阈值、每用户传输并发、传输总时长、记录数与限流固定上限）。已接受的控制操作由工作任务持有至结束，断线/超时须先核对结果，不自动重复提交。
 
 ## 频道文件
 
@@ -269,7 +365,7 @@ ycall-server backup /不存在的新路径/ycall.sqlite3
 
 图片预览支持 JPEG/JPG、PNG、WebP、GIF。**聊天图片**的 `/preview` 与 `/thumbnail` 返回服务端生成的 512 px、去 EXIF 缩略图（不透明 JPEG / 含 alpha PNG，GIF/WebP 取首帧），原图通过下载票据获取且保留原始字节（**原图下载可能含 EXIF**）；v16 legacy 附件与频道文件仍走原图预览路径。服务端依据实际字节识别格式，不内联显示 SVG/HTML。原图预览（频道文件/旧附件）独立上限为 16 MiB、每边 8192、2400 万像素，超出可下载原文件；新图片缩略图不受 16 MiB 原图预览上限影响。频道文件与消息附件的原图预览/下载均计入全服下载总限速与四个传输名额；新图片缩略图从 SQLite 返回，不占对象下载流。新上传图片在完成前完整解码校验，损坏/超尺寸直接拒绝；旧原图预览路径只检查格式和头部尺寸，不保证损坏图片能完整解码。读取 API 使用已认证会话令牌，生产 Web CSP 增加 blob: 图片来源；本轮未改 Web，历史记录/缩略图界面需后续接入。代码依据锁定版本 [image 0.25.8 ImageReader](https://docs.rs/image/0.25.8/image/struct.ImageReader.html)，启用 JPEG/PNG/GIF/WebP codec；媒体版本和参数不变。
 
-服务器设置页调整频道文件单文件上限（默认 **50,000,000 字节**）、全服务文件上传/下载带宽（各为 **B/s，0 不限速**），保存立即生效且重启保留。大小上限用于新上传；调速用于后续分块，旧分块等待最长约 1 秒。两方向分别共用限速器，所有连接合计，允许初始最多一个分块的突发；不计算 HTTP/TLS 等协议开销。消息附件的上传、下载与预览同样共用这两个方向的限速器；附件大小上限由 `ChatSettings.attachment_max_bytes` 控制（默认 25 MiB），不随频道文件单文件上限变化。固定最多 4 个文件传输，分块最多 16 KiB，有限队列和背压；上传 30 秒无新数据、下载队列 30 秒不消费结束传输，限速等待不算上传接收超时。0 不限速不代表保证链路优先级，请按实际带宽预留语音余量。
+服务器设置页调整频道文件单文件上限（默认 **50,000,000 字节**）、全服务文件上传/下载带宽（各为 **B/s，0 不限速**），保存立即生效且重启保留。大小上限用于新上传；调速用于后续分块，旧分块等待最长约 1 秒。两方向分别共用限速器，所有连接合计，允许初始最多一个分块的突发；不计算 HTTP/TLS 等协议开销。消息附件的上传、下载与预览同样共用这两个方向的限速器；附件大小上限由 `ChatSettings.attachment_max_bytes` 控制（默认 25 MiB），不随频道文件单文件上限变化。v18 起：全局最多 **4** 个传输/文件操作名额，每用户同时上传+下载/预览最多 **2**（可配，0=不限，最大 4，跨上传/下载合计），单次传输总时长默认 **30 分钟**（可配，0=不限），空闲 **30 秒**无进展结束传输；超时/断开后清理 `.part` 与未完成记录，上传与下载都适用。分块最多 16 KiB，有限队列和背压；限速等待不算上传接收空闲超时，但计入总时长。0 不限速不代表保证链路优先级，请按实际带宽预留语音余量。
 
 文件 HTTP 复用签名认证后的在线 WS 会话，令牌仅驻留内存；切频道、撤权、断线及停服结束相应传输，已经收到的字节不能收回。下载使用 30 秒一次性链接并再次检查原会话与权限，浏览器直接保存而非整文件缓存为 Blob；点击后提示开始，实际完成/中断以浏览器下载管理器为准。刷新获取最新上限；权限和大小始终由服务端实际执行处裁决。取消上传可能与最终提交同时发生，界面提示刷新确认，不伪称一定未保存。
 
@@ -398,7 +494,7 @@ Remove-Item Env:YCALL_LOAD_SECONDS, Env:YCALL_LOAD_REPORT
 - **语音 INFO 日志**：`voice_start`、`voice_ready`、`voice_roam`（脱敏 old/new peer）、`voice_idle_timeout`（30 s UDP 无有效包）、`voice_close`（`cause`：`voice_stop`/`control_closed`/`shutdown`/`ended`）。`stats` 计数中的 `expired`/`roams`/`codec_rejected` 仍来自原有 NativeUdp 计数器。
 - **周期统计**：`server stats interval_ms=... online=... voices=... forwarded_delta/total expired_delta/total roams_delta/total codec_rejected_delta/total ...`（另含 `rejected`/`limited`/`oversized`/`queue_drops`/`send_timeouts`/`peer_errors`/`auth_failures`/`control_timeouts`/`udp_idle_timeouts`/`broadcast_lagged` 等）；启动先打一行基线，之后按间隔输出，退出时停止。
 - **配置**：`YCALL_CONTROL_TIMEOUT_MS`（默认 30000；100..=600000）控制已认证控制连接的读超时；`YCALL_STATS_INTERVAL_MS`（默认 30000；`0` 关闭周期统计；10..=3600000）。见 `.env.example`。
-- **脱敏**：客户端地址统一为 IPv4 `/16` 前缀 + 端口（`a.b.*.*:port`）或 IPv6 `/32` + 端口；UID 只打前 8 位；不记录密码、频道密码、签名、公钥、文件 session token、权限码或完整错误字符串（只记 ErrorKind/OS 错误码）。启动监听日志只打端口，不打印服务器监听/公网地址。（此 2026-10 历史条目已被 2026-12-27 TLS 条目取代：启动只打 TLS 已启用与 SPKI 指纹，不打端口/IP。）
+- **脱敏**：v18 起客户端地址只保留 IPv4 `/16` 前缀（`a.b.*.*`）或 IPv6 `/32` 前缀（如 `[x:y::/32]`），**不记录源端口**；`session_open` 保留昵称与 UID 前 8 位；不记录密码、频道密码、签名、公钥、文件 session token、权限码或完整错误字符串（只记 ErrorKind/OS 错误码）。启动监听日志只打端口，不打印服务器监听/公网地址。（此 2026-10 历史条目已被 2026-12-27 TLS 条目取代：启动只打 TLS 已启用与 SPKI 指纹，不打端口/IP。）v18 新增配额/校准/清理日志只记录字节数/计数、短对象 ID 与粗分类错误类别，不打印消息正文、文件名、令牌或地址。
 - **测试**：`cargo test --offline` 覆盖 `observability` 单测（脱敏/关闭原因/统计 delta）、控制读超时日志、正常 peer close 日志、认证失败不泄密、周期统计任务日志；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`。
 - S1 提交时尚未实现 S2（`reconnect=true` 同 UID 接管/频道继承），已在下一节完成；控制读超时从 45 s 降为默认 30 s，可用上述环境变量回退。
 
