@@ -576,11 +576,19 @@ impl Fixture {
         }
     }
 
-    async fn close(self) {
-        self.app.shutdown.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.app.drain()).await;
-        self.task.abort();
-        let _ = self.task.await;
+    /// Stop the test server but keep the temporary directory alive for callers
+    /// that need to reopen the database or inspect files after shutdown.
+    /// Drop the returned `TempDir` only after those assertions finish.
+    async fn close(self) -> tempfile::TempDir {
+        let Fixture {
+            _dir, app, task, ..
+        } = self;
+        app.shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), app.drain()).await;
+        task.abort();
+        let _ = task.await;
+        drop(app);
+        _dir
     }
 }
 
@@ -734,7 +742,11 @@ async fn hardening_settings_validate_push_audit_persist_and_expose_usage() {
     assert_eq!(settings.usage.thumbnails_bytes, 0);
     assert_eq!(settings.usage.reserved_bytes, 0);
     let db_path = f.path.clone();
-    f.close().await;
+    let _dir = f.close().await;
+    assert!(
+        db_path.is_file(),
+        "close() must keep the temporary database alive while the caller retains the TempDir"
+    );
     // Reopening the database preserves the saved hardening row.
     let reopened = Store::open(&db_path).unwrap();
     assert_eq!(reopened.hardening_settings().await.unwrap(), valid);
