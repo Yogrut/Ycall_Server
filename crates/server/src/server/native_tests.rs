@@ -265,7 +265,7 @@ async fn native_real_udp_rejects_forgery_replay_and_oversize_without_poisoning_n
         .await
         .rooms
         .iter()
-        .find(|r| r.channel.id == "lobby")
+        .find(|r| r.channel.id == "lobby-voice")
         .unwrap()
         .media
         .subscribe();
@@ -426,7 +426,7 @@ async fn native_fanout_isolates_channels_and_stops_old_routes_on_move_revoke_and
         .id;
     let b_uid = b.member.read().unwrap().uid.clone();
     app.store
-        .assign_channel_group(AdminActor::Local, b_uid, "lobby".into(), Some(group))
+        .assign_channel_group(AdminActor::Local, b_uid, "lobby-voice".into(), Some(group))
         .await
         .unwrap();
     {

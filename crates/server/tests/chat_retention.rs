@@ -938,7 +938,7 @@ async fn changing_chat_settings_wakes_the_history_task_without_waiting_for_its_i
             &db,
             &f.root(),
             &pending_id,
-            "lobby",
+            "lobby-voice",
             now - 10 * DAY_MS,
             -1,
             1,
@@ -965,12 +965,12 @@ async fn changing_chat_settings_wakes_the_history_task_without_waiting_for_its_i
         insert_text(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "wake-old-channel",
             now - 2 * DAY_MS,
         );
         insert_text(&db, "server", None, "wake-old-server", now - 2 * DAY_MS);
-        insert_text(&db, "channel", Some("lobby"), "wake-new-channel", now);
+        insert_text(&db, "channel", Some("lobby-voice"), "wake-new-channel", now);
         insert_text(&db, "server", None, "wake-new-server", now);
     }
     let (ok, message) = f
@@ -1017,11 +1017,11 @@ async fn text_retention_keep_preserves_old_channel_and_server_text() {
         insert_text(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "keep-old-channel",
             now - 30 * DAY_MS,
         );
-        insert_text(&db, "channel", Some("lobby"), "keep-new-channel", now);
+        insert_text(&db, "channel", Some("lobby-voice"), "keep-new-channel", now);
         insert_text(&db, "server", None, "keep-old-server", now - 30 * DAY_MS);
         insert_text(&db, "server", None, "keep-new-server", now);
     }
@@ -1057,7 +1057,7 @@ async fn text_retention_days_expires_only_old_pure_text_in_channel_and_server_st
     let mut f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files"]).await;
     // A real attachment message, backdated well past the text cutoff.
-    let attachment = f.upload_png("lobby", "retained.png", &f.token).await;
+    let attachment = f.upload_png("lobby-voice", "retained.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &attachment, "kept-caption").await;
     assert!(ok, "{message}");
     let now = now_ms();
@@ -1076,11 +1076,11 @@ async fn text_retention_days_expires_only_old_pure_text_in_channel_and_server_st
         insert_text(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "old-channel",
             now - 2 * DAY_MS,
         );
-        insert_text(&db, "channel", Some("lobby"), "new-channel", now);
+        insert_text(&db, "channel", Some("lobby-voice"), "new-channel", now);
         insert_text(&db, "server", None, "old-server", now - 2 * DAY_MS);
         insert_text(&db, "server", None, "new-server", now);
     }
@@ -1146,7 +1146,7 @@ async fn text_retention_recent_per_channel_applies_per_channel_and_to_the_server
             insert_text(
                 &db,
                 "channel",
-                Some("lobby"),
+                Some("lobby-voice"),
                 text,
                 now - (4 - index as i64) * DAY_MS,
             );
@@ -1175,7 +1175,7 @@ async fn text_retention_recent_per_channel_applies_per_channel_and_to_the_server
             &db,
             &f.root(),
             &attachment,
-            "lobby",
+            "lobby-voice",
             now - 10 * DAY_MS,
             1,
             1,
@@ -1185,7 +1185,7 @@ async fn text_retention_recent_per_channel_applies_per_channel_and_to_the_server
         );
         insert_attachment_message(
             &db,
-            "lobby",
+            "lobby-voice",
             &attachment,
             "lobby-attachment",
             now - 10 * DAY_MS,
@@ -1250,10 +1250,10 @@ async fn text_retention_recent_per_channel_applies_per_channel_and_to_the_server
 async fn attachment_retention_days_deletes_whole_message_object_and_thumbnail() {
     let mut f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files"]).await;
-    let expired = f.upload_png("lobby", "expired.png", &f.token).await;
+    let expired = f.upload_png("lobby-voice", "expired.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &expired, "expired caption").await;
     assert!(ok, "{message}");
-    let kept = f.upload_png("lobby", "kept.png", &f.token).await;
+    let kept = f.upload_png("lobby-voice", "kept.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &kept, "kept caption").await;
     assert!(ok, "{message}");
     let now = now_ms();
@@ -1364,7 +1364,7 @@ async fn attachment_retention_days_deletes_whole_message_object_and_thumbnail() 
 async fn attachment_retention_zero_keeps_old_attachments_and_text_policy_never_expires_them() {
     let mut f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files"]).await;
-    let forever = f.upload_png("lobby", "forever.png", &f.token).await;
+    let forever = f.upload_png("lobby-voice", "forever.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &forever, "forever caption").await;
     assert!(ok, "{message}");
     let now = now_ms();
@@ -1384,7 +1384,7 @@ async fn attachment_retention_zero_keeps_old_attachments_and_text_policy_never_e
         insert_text(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "old-pure-text",
             now - 2 * DAY_MS,
         );
@@ -1437,8 +1437,10 @@ async fn attachment_retention_zero_keeps_old_attachments_and_text_policy_never_e
 async fn channel_files_are_untouched_by_history_retention() {
     let mut f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files", "upload"]).await;
-    let file = f.upload_channel_file("lobby", "keep.txt", &f.token).await;
-    let attachment = f.upload_png("lobby", "expire.png", &f.token).await;
+    let file = f
+        .upload_channel_file("lobby-voice", "keep.txt", &f.token)
+        .await;
+    let attachment = f.upload_png("lobby-voice", "expire.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &attachment, "expired caption").await;
     assert!(ok, "{message}");
     let now = now_ms();
@@ -1491,8 +1493,13 @@ async fn channel_files_are_untouched_by_history_retention() {
     );
     assert!(f.root().join(&file).exists());
     let page = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     let listed = page["files"].as_array().unwrap();
@@ -1506,10 +1513,12 @@ async fn channel_files_are_untouched_by_history_retention() {
 async fn unpublished_attachments_older_than_a_day_are_cleaned_within_the_grace_period() {
     let f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files"]).await;
-    let old_image = f.upload_png("lobby", "draft-old.png", &f.token).await;
-    let young_image = f.upload_png("lobby", "draft-young.png", &f.token).await;
+    let old_image = f.upload_png("lobby-voice", "draft-old.png", &f.token).await;
+    let young_image = f
+        .upload_png("lobby-voice", "draft-young.png", &f.token)
+        .await;
     let old_text = f
-        .upload_attachment("lobby", "draft-old.txt", b"draft".to_vec(), &f.token)
+        .upload_attachment("lobby-voice", "draft-old.txt", b"draft".to_vec(), &f.token)
         .await;
     let now_s = now_secs();
     {
@@ -1733,7 +1742,7 @@ async fn history_cleanup_drains_multiple_batches_and_leaves_no_orphans() {
             insert_text(
                 &tx,
                 "channel",
-                Some("lobby"),
+                Some("lobby-voice"),
                 &format!("old-text-{index:03}"),
                 now - 5 * DAY_MS + index as i64,
             );
@@ -1746,7 +1755,7 @@ async fn history_cleanup_drains_multiple_batches_and_leaves_no_orphans() {
                 &tx,
                 &root,
                 &id,
-                "lobby",
+                "lobby-voice",
                 now - 5 * DAY_MS + index as i64,
                 1,
                 1,
@@ -1756,13 +1765,13 @@ async fn history_cleanup_drains_multiple_batches_and_leaves_no_orphans() {
             );
             insert_attachment_message(
                 &tx,
-                "lobby",
+                "lobby-voice",
                 &id,
                 &format!("old-attachment-{index:03}"),
                 now - 5 * DAY_MS + index as i64,
             );
         }
-        insert_text(&tx, "channel", Some("lobby"), "fresh-text", now);
+        insert_text(&tx, "channel", Some("lobby-voice"), "fresh-text", now);
         insert_text(&tx, "server", None, "fresh-server", now);
         tx.commit().unwrap();
     }
@@ -1802,8 +1811,8 @@ async fn history_cleanup_drains_multiple_batches_and_leaves_no_orphans() {
 async fn pending_attachment_cleanup_survives_a_failed_object_deletion_and_retries() {
     let mut f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files"]).await;
-    let blocked = f.upload_png("lobby", "blocked.png", &f.token).await;
-    let missing = f.upload_png("lobby", "missing.png", &f.token).await;
+    let blocked = f.upload_png("lobby-voice", "blocked.png", &f.token).await;
+    let missing = f.upload_png("lobby-voice", "missing.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &blocked, "blocked caption").await;
     assert!(ok, "{message}");
     let (ok, message) = publish_attachment(&mut f.socket, &missing, "missing caption").await;
@@ -1833,7 +1842,7 @@ async fn pending_attachment_cleanup_survives_a_failed_object_deletion_and_retrie
     insert_text(
         &f.db(),
         "channel",
-        Some("lobby"),
+        Some("lobby-voice"),
         "old-text-during-failed-pending",
         now - 2 * DAY_MS,
     );
@@ -1912,11 +1921,11 @@ async fn startup_recovery_cleans_pending_attachments_and_repairs_history_referen
     let mut f = Fixture::new().await;
     f.grant(&f.uid, &["text", "attach_files"]).await;
     // Real uploads give us valid objects and thumbnails to corrupt afterwards.
-    let with_object = f.upload_png("lobby", "p-object.png", &f.token).await;
-    let missing_object = f.upload_png("lobby", "p-missing.png", &f.token).await;
-    let blocked_object = f.upload_png("lobby", "p-blocked.png", &f.token).await;
-    let unpublished = f.upload_png("lobby", "u.png", &f.token).await;
-    let valid = f.upload_png("lobby", "v.png", &f.token).await;
+    let with_object = f.upload_png("lobby-voice", "p-object.png", &f.token).await;
+    let missing_object = f.upload_png("lobby-voice", "p-missing.png", &f.token).await;
+    let blocked_object = f.upload_png("lobby-voice", "p-blocked.png", &f.token).await;
+    let unpublished = f.upload_png("lobby-voice", "u.png", &f.token).await;
+    let valid = f.upload_png("lobby-voice", "v.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &valid, "valid-caption").await;
     assert!(ok, "{message}");
     f.shutdown().await;
@@ -1938,7 +1947,7 @@ async fn startup_recovery_cleans_pending_attachments_and_repairs_history_referen
             )
             .unwrap();
             if let Some(text) = message_text {
-                insert_attachment_message(&db, "lobby", id, text, now - 3 * DAY_MS);
+                insert_attachment_message(&db, "lobby-voice", id, text, now - 3 * DAY_MS);
             }
         }
         // An old, ready but unpublished attachment whose message must not
@@ -1950,7 +1959,7 @@ async fn startup_recovery_cleans_pending_attachments_and_repairs_history_referen
         .unwrap();
         insert_attachment_message(
             &db,
-            "lobby",
+            "lobby-voice",
             &unpublished,
             "unpublished-message",
             now - 3 * DAY_MS,
@@ -1958,7 +1967,7 @@ async fn startup_recovery_cleans_pending_attachments_and_repairs_history_referen
         // A message whose attachment row does not exist at all.
         insert_attachment_message(
             &db,
-            "lobby",
+            "lobby-voice",
             &uuid::Uuid::new_v4().to_string(),
             "dangling-message",
             now - 3 * DAY_MS,
@@ -2111,7 +2120,7 @@ async fn chat_sends_and_history_reads_keep_working_during_a_cleanup_round() {
             insert_text(
                 &tx,
                 "channel",
-                Some("lobby"),
+                Some("lobby-voice"),
                 &format!("expired-text-{index:03}"),
                 now - 5 * DAY_MS + index as i64,
             );
@@ -2122,7 +2131,7 @@ async fn chat_sends_and_history_reads_keep_working_during_a_cleanup_round() {
                 &tx,
                 &root,
                 &id,
-                "lobby",
+                "lobby-voice",
                 now - 5 * DAY_MS + index as i64,
                 1,
                 1,
@@ -2132,7 +2141,7 @@ async fn chat_sends_and_history_reads_keep_working_during_a_cleanup_round() {
             );
             insert_attachment_message(
                 &tx,
-                "lobby",
+                "lobby-voice",
                 &id,
                 &format!("expired-attachment-{index:03}"),
                 now - 5 * DAY_MS + index as i64,
@@ -2145,7 +2154,7 @@ async fn chat_sends_and_history_reads_keep_working_during_a_cleanup_round() {
             &tx,
             &root,
             &blocked_pending,
-            "lobby",
+            "lobby-voice",
             now - 10 * DAY_MS,
             -1,
             1,
@@ -2159,7 +2168,9 @@ async fn chat_sends_and_history_reads_keep_working_during_a_cleanup_round() {
     }
     // A fresh attachment uploaded before cleanup starts; it is published while
     // the cleanup is deleting the seeded rows and objects.
-    let fresh = f.upload_png("lobby", "concurrent.png", &f.token).await;
+    let fresh = f
+        .upload_png("lobby-voice", "concurrent.png", &f.token)
+        .await;
     let (ok, message) = f
         .admin(json!({
             "type":"chat_settings",
@@ -2272,16 +2283,21 @@ async fn explicit_channel_deletion_cascades_history_and_attachments_with_audit_w
         json!({
             "type":"manage",
             "request":"member-delete-default",
-            "command":{"type":"delete_channel","id":"lobby"}
+            "command":{"type":"delete_channel","id":"lobby-voice"}
         }),
     )
     .await;
     assert!(!ok);
     assert_eq!(message, "权限不足");
-    let (ok, message) = f.admin(json!({"type":"delete_channel","id":"lobby"})).await;
+    let (ok, message) = f
+        .admin(json!({"type":"delete_channel","id":"lobby-voice"}))
+        .await;
     assert!(!ok);
     assert_eq!(message, "不能删除默认频道");
-    assert_eq!(f.count("SELECT COUNT(*) FROM channels WHERE id='lobby'"), 1);
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM channels WHERE id='lobby-voice'"),
+        1
+    );
 
     // A permanent text channel with a pure text message, a published attachment
     // message, an unpublished new attachment and a legacy v16 attachment.
@@ -2398,7 +2414,9 @@ async fn explicit_channel_deletion_cascades_history_and_attachments_with_audit_w
     .await;
     assert!(ok, "{message}");
     assert_eq!(
-        f.count("SELECT COUNT(*) FROM messages WHERE channel='lobby' AND text='back in lobby'"),
+        f.count(
+            "SELECT COUNT(*) FROM messages WHERE channel='lobby-voice' AND text='back in lobby'"
+        ),
         1
     );
 
@@ -2564,7 +2582,7 @@ async fn temporary_channel_cleanup_removes_history_and_new_attachments() {
 
     // The last member leaves: the temporary channel, its messages and all of
     // its (new) attachments are removed, including the unpublished draft.
-    let (ok, message) = join(&mut f.socket, "lobby").await;
+    let (ok, message) = join(&mut f.socket, "lobby-voice").await;
     assert!(ok, "{message}");
     f.wait_for(
         || {
@@ -2596,7 +2614,7 @@ async fn temporary_channel_cleanup_removes_history_and_new_attachments() {
         assert!(!f.root().join(id).exists());
     }
     assert_eq!(
-        f.count("SELECT COUNT(*) FROM messages WHERE channel='lobby' AND text='lobby stays'"),
+        f.count("SELECT COUNT(*) FROM messages WHERE channel='lobby-voice' AND text='lobby stays'"),
         1
     );
     let (messages, next) = history(&mut f.socket, "channel", None).await;
@@ -2634,7 +2652,7 @@ async fn temporary_channel_cleanup_skips_channels_with_channel_files_or_legacy_a
     let protected = f.upload_png(&with_file, "protected.png", &f.token).await;
     let (ok, message) = publish_attachment(&mut f.socket, &protected, "protected caption").await;
     assert!(ok, "{message}");
-    let (ok, message) = join(&mut f.socket, "lobby").await;
+    let (ok, message) = join(&mut f.socket, "lobby-voice").await;
     assert!(ok, "{message}");
     assert_eq!(
         f.scalar("SELECT COUNT(*) FROM channels WHERE id=?1", [&with_file]),
@@ -2684,7 +2702,7 @@ async fn temporary_channel_cleanup_skips_channels_with_channel_files_or_legacy_a
         )
         .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let (ok, message) = join(&mut f.socket, "lobby").await;
+    let (ok, message) = join(&mut f.socket, "lobby-voice").await;
     assert!(ok, "{message}");
     f.wait_for(
         || {
@@ -2750,7 +2768,7 @@ async fn temporary_channel_cleanup_skips_channels_with_channel_files_or_legacy_a
     )
     .await;
     assert!(ok, "{message}");
-    let (ok, message) = join(&mut f.socket, "lobby").await;
+    let (ok, message) = join(&mut f.socket, "lobby-voice").await;
     assert!(ok, "{message}");
     assert_eq!(
         f.scalar("SELECT COUNT(*) FROM channels WHERE id=?1", [&with_legacy]),

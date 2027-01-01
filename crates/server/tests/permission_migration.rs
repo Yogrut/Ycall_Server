@@ -77,11 +77,11 @@ fn all_permissions() -> Permissions {
 }
 
 #[tokio::test]
-async fn fresh_v18_database_seeds_only_the_voice_read_baseline_for_guests() {
+async fn fresh_v19_database_seeds_only_the_voice_read_baseline_for_guests() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("fresh.db");
     let store = Store::open(&path).unwrap();
-    assert_eq!(version(&path), 18);
+    assert_eq!(version(&path), 19);
     {
         let db = Connection::open(&path).unwrap();
         assert_eq!(capabilities(&db, "server-guests"), BASIC_JSON);
@@ -105,8 +105,8 @@ async fn fresh_v18_database_seeds_only_the_voice_read_baseline_for_guests() {
     let admin_uid = store.init_admin(admin_key).await.unwrap();
     let admin = store.access(admin_uid).await.unwrap();
     assert!(admin.admin);
-    assert!(ALL.iter().all(|cap| admin.can(*cap, Some("lobby"))));
-    assert_eq!(admin.permissions("lobby"), all_permissions());
+    assert!(ALL.iter().all(|cap| admin.can(*cap, Some("lobby-voice"))));
+    assert_eq!(admin.permissions("lobby-voice"), all_permissions());
 
     let member_uid = store
         .authenticate(public_key(), String::new())
@@ -117,12 +117,21 @@ async fn fresh_v18_database_seeds_only_the_voice_read_baseline_for_guests() {
     assert!(!member.admin);
     // The channel-guests fallback grants Speak; everything else beyond BASIC
     // (Text/Download/Upload/AttachFiles/DeleteFiles) is absent.
-    assert_eq!(member.permissions("lobby"), Permissions::default());
+    assert_eq!(member.permissions("lobby-voice"), Permissions::default());
     assert!(!member.server.contains(&Capability::Text));
     assert!(!member.server.contains(&Capability::Download));
     assert!(!member.server.contains(&Capability::Upload));
     assert!(!member.server.contains(&Capability::AttachFiles));
     assert!(member.server.contains(&Capability::ReadMessages));
+    assert_eq!(member.permissions("lobby-text"), Permissions::default());
+    let channels = store.channels().await.unwrap();
+    assert_eq!(channels.len(), 2);
+    assert!(channels
+        .iter()
+        .any(|channel| channel.id == "lobby-text" && channel.is_default_text));
+    assert!(channels
+        .iter()
+        .any(|channel| channel.id == "lobby-voice" && channel.is_default_voice));
 }
 
 #[tokio::test]
@@ -178,7 +187,7 @@ async fn v17_standard_guest_set_is_narrowed_atomically_with_audit_others_untouch
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(version(&path), 18);
+    assert_eq!(version(&path), 19);
     {
         let db = Connection::open(&path).unwrap();
         assert_eq!(
@@ -243,7 +252,7 @@ async fn customized_guest_group_is_left_untouched_and_not_audited() {
             other_groups(&db)
         };
         let store = Store::open(&path).unwrap();
-        assert_eq!(version(&path), 18);
+        assert_eq!(version(&path), 19);
         let db = Connection::open(&path).unwrap();
         assert_eq!(
             capabilities(&db, "server-guests"),
@@ -309,7 +318,7 @@ async fn v18_permission_change_failure_rolls_back_settings_and_version() {
             .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(version(&path), 18);
+    assert_eq!(version(&path), 19);
     {
         let db = Connection::open(&path).unwrap();
         assert_eq!(capabilities(&db, "server-guests"), BASIC_JSON);
@@ -328,7 +337,7 @@ async fn v18_permission_change_failure_rolls_back_settings_and_version() {
     // A subsequent normal open is idempotent.
     drop(store);
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(version(&path), 18);
+    assert_eq!(version(&path), 19);
     {
         let db = Connection::open(&path).unwrap();
         assert_eq!(capabilities(&db, "server-guests"), BASIC_JSON);

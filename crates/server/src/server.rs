@@ -2578,7 +2578,7 @@ mod tests {
             &app,
             "pending".into(),
             identity.uid,
-            "lobby",
+            "lobby-voice",
             None,
             verified,
             None,
@@ -2596,13 +2596,13 @@ mod tests {
     async fn admission_rejects_a_channel_password_changed_after_verification() {
         let (_temp, app, public) = admission_fixture().await;
         let identity = app.store.authenticate(public, String::new()).await.unwrap();
-        let hash = check_channel_password(&app, "lobby", String::new())
+        let hash = check_channel_password(&app, "lobby-voice", String::new())
             .await
             .unwrap();
         manage(
             &app,
             ManagementCommand::ChannelPassword {
-                id: "lobby".into(),
+                id: "lobby-voice".into(),
                 password: Some("new-secret".into()),
             },
         )
@@ -2612,7 +2612,7 @@ mod tests {
             &app,
             "pending".into(),
             identity.uid,
-            "lobby",
+            "lobby-voice",
             hash,
             None,
             None
@@ -2636,7 +2636,7 @@ mod tests {
                     description: None,
                     id: None,
                     name: "new default".into(),
-                    kind: ChannelKind::Text,
+                    kind: ChannelKind::Voice,
                     lifetime: ChannelLifetime::Permanent,
                     after: None,
                     password: ChannelPasswordChange::Keep,
@@ -2650,7 +2650,7 @@ mod tests {
             &app,
             "pending".into(),
             identity.uid,
-            "lobby",
+            "lobby-voice",
             None,
             None,
             None
@@ -2674,7 +2674,7 @@ mod tests {
             &app,
             "old".into(),
             authenticated.uid,
-            "lobby",
+            "lobby-voice",
             None,
             None,
             None,
@@ -2697,7 +2697,7 @@ mod tests {
             &app,
             ManagementCommand::ChannelGroup {
                 uid: uid.clone(),
-                channel: "lobby".into(),
+                channel: "lobby-voice".into(),
                 group: Some("channel-members".into()),
             },
         )
@@ -2718,7 +2718,7 @@ mod tests {
             &app,
             "reconnected".into(),
             pending.uid,
-            "lobby",
+            "lobby-voice",
             None,
             None,
             None,
@@ -2763,7 +2763,7 @@ mod tests {
             &app,
             "old".into(),
             authenticated.uid,
-            "lobby",
+            "lobby-voice",
             None,
             None,
             None,
@@ -2787,7 +2787,7 @@ mod tests {
                 &app,
                 "reconnected".into(),
                 pending.uid,
-                "lobby",
+                "lobby-voice",
                 None,
                 None,
                 None
@@ -2811,7 +2811,7 @@ mod tests {
                 &app,
                 "too late".into(),
                 pending.uid,
-                "lobby",
+                "lobby-voice",
                 None,
                 None,
                 None
@@ -2827,7 +2827,7 @@ mod tests {
     async fn read_timeout_reason_is_not_overwritten_by_late_slow_client_emit() {
         let (_temp, app, public) = admission_fixture().await;
         let uid = crate::identity::key(&public).unwrap().0;
-        let (session, _rx) = admit(&app, "slow".into(), uid, "lobby", None, None, None)
+        let (session, _rx) = admit(&app, "slow".into(), uid, "lobby-voice", None, None, None)
             .await
             .unwrap();
         let timeout_message = "控制连接读取超时（150 ms 无消息），连接已结束";
@@ -2863,20 +2863,20 @@ mod tests {
     async fn pending_voice_cannot_survive_move_away_and_back_or_channel_revocation() {
         let (_temp, app, public) = admission_fixture().await;
         let uid = crate::identity::key(&public).unwrap().0;
-        let (session, _) = admit(&app, "pending".into(), uid, "lobby", None, None, None)
+        let (session, _) = admit(&app, "pending".into(), uid, "lobby-voice", None, None, None)
             .await
             .unwrap();
         let before = session.transmission.load(Ordering::Acquire);
-        assert!(voice_context_valid(&session, "lobby", before));
+        assert!(voice_context_valid(&session, "lobby-voice", before));
         session.member.write().unwrap().channel = "elsewhere".into();
         session.stop_voice().await;
-        session.member.write().unwrap().channel = "lobby".into();
+        session.member.write().unwrap().channel = "lobby-voice".into();
         assert!(
-            !voice_context_valid(&session, "lobby", before),
+            !voice_context_valid(&session, "lobby-voice", before),
             "returning to the same ID must not revive an old media handshake"
         );
         let now = session.transmission.load(Ordering::Acquire);
-        assert!(voice_context_valid(&session, "lobby", now));
+        assert!(voice_context_valid(&session, "lobby-voice", now));
         session
             .access
             .write()
@@ -2884,7 +2884,7 @@ mod tests {
             .channels
             .iter_mut()
             .for_each(|c| c.capabilities.retain(|cap| *cap != JoinVoice));
-        assert!(!voice_context_valid(&session, "lobby", now));
+        assert!(!voice_context_valid(&session, "lobby-voice", now));
         session.end("test finished");
         app.hub.lock().await.sessions.clear();
         app.drain().await.unwrap();

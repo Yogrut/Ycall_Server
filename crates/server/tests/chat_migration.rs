@@ -3,6 +3,7 @@
 //! and live in `tempfile` directories.
 
 mod common;
+mod legacy_fixture;
 
 use axum::{
     body::Body,
@@ -13,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use common::TestPermissions;
 use futures::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
+use legacy_fixture::reset_to_legacy_lobby;
 use p256::ecdsa::{signature::Signer, SigningKey};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -228,7 +230,7 @@ fn snapshot(db: &Connection) -> Snapshots {
     Snapshots {
         config_preserved: select_rows(
             db,
-            "SELECT key,value FROM config WHERE key NOT IN ('chat_settings','hardening_settings')",
+            "SELECT key,value FROM config WHERE key NOT IN ('chat_settings','hardening_settings','default_channel','default_text_channel','default_voice_channel')",
         ),
         tables: PRESERVED_TABLES
             .into_iter()
@@ -266,9 +268,9 @@ fn assert_v16_shape(db: &Connection) {
     );
 }
 
-fn assert_v18_shape(db: &Connection) {
+fn assert_v19_shape(db: &Connection) {
     assert_eq!(application_id(db), APPLICATION_ID);
-    assert_eq!(user_version(db), 18);
+    assert_eq!(user_version(db), 19);
     assert!(has_table(db, "messages"));
     assert!(has_table(db, "attachment_thumbnails"));
     assert_columns(db, "attachments", &V17_ATTACHMENT_COLUMNS);
@@ -383,7 +385,8 @@ async fn seed_v16(path: &Path) -> V16Seed {
     let files_root = PathBuf::from(format!("{}.files", path.display()));
     let store = Store::open(path).unwrap();
     let server_id = store.server_id().await.unwrap();
-    assert_eq!(store.default_channel().await.unwrap(), "lobby");
+    assert_eq!(store.default_channel().await.unwrap(), "lobby-voice");
+    reset_to_legacy_lobby(path);
 
     let admin_public = STANDARD.encode(
         SigningKey::random(&mut rand::rngs::OsRng)
@@ -632,6 +635,11 @@ async fn v16_migration_preserves_existing_data_and_marks_only_old_attachments_le
     // Existing identity, channel and permission state is still served correctly.
     assert_eq!(store.server_id().await.unwrap(), seed.server_id);
     assert_eq!(store.default_channel().await.unwrap(), "lobby");
+    assert_eq!(
+        store.default_voice_channel().await.unwrap().as_deref(),
+        Some("lobby")
+    );
+    assert_eq!(store.default_text_channel().await.unwrap(), None);
     let channels = store.channels().await.unwrap();
     assert_eq!(channels.len(), 2);
     let retained = channels
@@ -700,7 +708,7 @@ async fn v16_migration_preserves_existing_data_and_marks_only_old_attachments_le
     let new_attachment_id = "55555555-5555-4555-8555-555555555555".to_owned();
     {
         let db = Connection::open(&path).unwrap();
-        assert_v18_shape(&db);
+        assert_v19_shape(&db);
         assert_eq!(count(&db, "messages"), 0);
         assert_eq!(count(&db, "attachment_thumbnails"), 0);
         assert_eq!(count(&db, "attachments"), seed.legacy.len() as i64);
@@ -822,7 +830,7 @@ async fn v16_migration_preserves_existing_data_and_marks_only_old_attachments_le
     assert_eq!(reopened_history, channel_history);
     drop(reopened);
     let db = Connection::open(&path).unwrap();
-    assert_v18_shape(&db);
+    assert_v19_shape(&db);
     assert_eq!(
         full_snapshot(&db),
         before_reopen,
@@ -868,7 +876,7 @@ fn assert_fixed_database_upgrades_cleanly(path: &Path, seed: &V16Seed) {
     let store = Store::open(path).unwrap();
     drop(store);
     let db = Connection::open(path).unwrap();
-    assert_v18_shape(&db);
+    assert_v19_shape(&db);
     let after = snapshot(&db);
     assert_eq!(after.tables, seed.snapshots.tables);
     assert_eq!(after.attachments_v16, seed.snapshots.attachments_v16);
@@ -1286,7 +1294,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     let image_bytes = encoded.into_inner();
     let photo_upload = upload(
         &server,
-        "/api/ycall/attachments/lobby/photo.png",
+        "/api/ycall/attachments/lobby-voice/photo.png",
         image_bytes.clone(),
     )
     .await;
@@ -1294,7 +1302,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     let note_bytes = b"attachment note bytes".to_vec();
     let note_upload = upload(
         &server,
-        "/api/ycall/attachments/lobby/note.txt",
+        "/api/ycall/attachments/lobby-voice/note.txt",
         note_bytes.clone(),
     )
     .await;
@@ -1302,7 +1310,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     let channel_bytes = b"channel file bytes".to_vec();
     let channel_upload = upload(
         &server,
-        "/api/ycall/files/lobby/channel.bin",
+        "/api/ycall/files/lobby-voice/channel.bin",
         channel_bytes.clone(),
     )
     .await;
@@ -1340,7 +1348,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     let channel_before = server
         .app
         .store
-        .history_messages(TextScope::Channel, Some("lobby".into()), None, 50)
+        .history_messages(TextScope::Channel, Some("lobby-voice".into()), None, 50)
         .await
         .unwrap();
     let server_before = server
@@ -1494,7 +1502,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     }
     {
         let db = Connection::open(&backup_path).unwrap();
-        assert_v18_shape(&db);
+        assert_v19_shape(&db);
         assert_eq!(
             full_snapshot(&db),
             source_rows,
@@ -1520,7 +1528,7 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     let restored_access = restored.app.store.access(uid.clone()).await.unwrap();
     assert!(!restored_access.admin);
     assert_eq!(
-        restored_access.permissions("lobby"),
+        restored_access.permissions("lobby-voice"),
         Permissions {
             speak: true,
             text: true,
@@ -1535,8 +1543,8 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
 
     // Thumbnail and preview endpoints serve the SQLite blob restored from backup.
     for path in [
-        format!("/api/ycall/attachments/lobby/{photo_id}/thumbnail"),
-        format!("/api/ycall/attachments/lobby/{photo_id}/preview"),
+        format!("/api/ycall/attachments/lobby-voice/{photo_id}/thumbnail"),
+        format!("/api/ycall/attachments/lobby-voice/{photo_id}/preview"),
     ] {
         let response = restored
             .request("GET", &path, &restored.token, Body::empty())
@@ -1550,19 +1558,25 @@ async fn backup_and_restore_keep_chat_history_thumbnails_metadata_and_objects() 
     // Original attachment and channel-file bytes are downloadable after restore.
     assert_eq!(
         restored
-            .ticket_download(&format!("/api/ycall/attachments/lobby/{photo_id}/ticket"))
+            .ticket_download(&format!(
+                "/api/ycall/attachments/lobby-voice/{photo_id}/ticket"
+            ))
             .await,
         image_bytes
     );
     assert_eq!(
         restored
-            .ticket_download(&format!("/api/ycall/attachments/lobby/{note_id}/ticket"))
+            .ticket_download(&format!(
+                "/api/ycall/attachments/lobby-voice/{note_id}/ticket"
+            ))
             .await,
         note_bytes
     );
     assert_eq!(
         restored
-            .ticket_download(&format!("/api/ycall/files/lobby/{channel_file_id}/ticket"))
+            .ticket_download(&format!(
+                "/api/ycall/files/lobby-voice/{channel_file_id}/ticket"
+            ))
             .await,
         channel_bytes
     );

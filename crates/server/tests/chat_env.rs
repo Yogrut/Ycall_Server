@@ -126,6 +126,10 @@ fn downgrade_to_unseeded_v16(path: &Path) {
          ALTER TABLE attachments DROP COLUMN width;
          ALTER TABLE attachments DROP COLUMN height;
          DELETE FROM config WHERE key IN ('chat_settings','chat_last_created_at');
+         DELETE FROM config WHERE key IN ('default_text_channel','default_voice_channel');
+         DELETE FROM channels WHERE id IN ('lobby-text','lobby-voice');
+         INSERT OR IGNORE INTO channels(id,name,kind,lifetime,position) VALUES('lobby','大厅','voice','permanent',0);
+         INSERT OR REPLACE INTO config(key,value) VALUES('default_channel','lobby');
          PRAGMA user_version=16;",
     )
     .unwrap();
@@ -151,7 +155,7 @@ async fn chat_environment_seeds_only_the_first_v17_migration_and_invalid_values_
     assert_eq!(defaults.text_retention, TextRetention::Keep);
     assert_eq!(defaults.attachment_retention_days, 30);
     drop(store);
-    assert_eq!(user_version(&Connection::open(&defaults_path).unwrap()), 18);
+    assert_eq!(user_version(&Connection::open(&defaults_path).unwrap()), 19);
     assert_eq!(saved_chat_settings(&defaults_path), ChatSettings::default());
 
     // 2. A v16 database without a chat_settings row takes its initial v17 values
@@ -176,7 +180,7 @@ async fn chat_environment_seeds_only_the_first_v17_migration_and_invalid_values_
         }
     );
     drop(store);
-    assert_eq!(user_version(&Connection::open(&custom_path).unwrap()), 18);
+    assert_eq!(user_version(&Connection::open(&custom_path).unwrap()), 19);
     assert_eq!(saved_chat_settings(&custom_path), custom);
 
     // 3. Once the row exists, changed environment values never overwrite it.
@@ -264,7 +268,7 @@ async fn chat_environment_seeds_only_the_first_v17_migration_and_invalid_values_
     drop(store);
     {
         let db = Connection::open(&invalid_path).unwrap();
-        assert_eq!(user_version(&db), 18);
+        assert_eq!(user_version(&db), 19);
         assert!(has_table(&db, "messages"));
         assert!(has_table(&db, "attachment_thumbnails"));
         assert!(has_column(&db, "attachments", "legacy"));

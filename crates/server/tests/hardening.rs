@@ -446,7 +446,7 @@ impl Fixture {
         name: &str,
         body: impl Into<reqwest::Body>,
     ) -> reqwest::Response {
-        self.put(token, &format!("/api/ycall/files/lobby/{name}"), body)
+        self.put(token, &format!("/api/ycall/files/lobby-voice/{name}"), body)
             .await
     }
 
@@ -456,8 +456,12 @@ impl Fixture {
         name: &str,
         body: impl Into<reqwest::Body>,
     ) -> reqwest::Response {
-        self.put(token, &format!("/api/ycall/attachments/lobby/{name}"), body)
-            .await
+        self.put(
+            token,
+            &format!("/api/ycall/attachments/lobby-voice/{name}"),
+            body,
+        )
+        .await
     }
 
     async fn raw_upload(
@@ -471,7 +475,7 @@ impl Fixture {
             .await
             .unwrap();
         let header = format!(
-            "PUT /api/ycall/files/lobby/{name} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {length}\r\n\r\n",
+            "PUT /api/ycall/files/lobby-voice/{name} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {length}\r\n\r\n",
             self.authority()
         );
         socket.write_all(header.as_bytes()).await.unwrap();
@@ -486,7 +490,7 @@ impl Fixture {
             .await
             .unwrap();
         let header = format!(
-            "PUT /api/ycall/files/lobby/{name} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            "PUT /api/ycall/files/lobby-voice/{name} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             self.authority()
         );
         socket.write_all(header.as_bytes()).await.unwrap();
@@ -520,9 +524,9 @@ impl Fixture {
 
     async fn ticket_path(&self, token: &str, attachment: bool, id: &str) -> reqwest::Response {
         let prefix = if attachment {
-            "/api/ycall/attachments/lobby"
+            "/api/ycall/attachments/lobby-voice"
         } else {
-            "/api/ycall/files/lobby"
+            "/api/ycall/files/lobby-voice"
         };
         self.http
             .post(format!("{}{prefix}/{id}/ticket", self.origin))
@@ -1423,7 +1427,7 @@ async fn channel_file_and_attachment_record_limits_return_409_and_release() {
         for index in 0..1_999 {
             tx.execute(
                 "INSERT INTO files(id,channel,name,directory,size,ready,created)
-                 VALUES(?1,'lobby',?2,'/',0,1,0)",
+                 VALUES(?1,'lobby-voice',?2,'/',0,1,0)",
                 rusqlite::params![
                     format!("seed-file-{index}"),
                     format!("seed-file-{index:04}.txt")
@@ -1452,7 +1456,7 @@ async fn channel_file_and_attachment_record_limits_return_409_and_release() {
     let count: i64 = Connection::open(&f.path)
         .unwrap()
         .query_row(
-            "SELECT COUNT(*) FROM files WHERE channel='lobby'",
+            "SELECT COUNT(*) FROM files WHERE channel='lobby-voice'",
             [],
             |row| row.get(0),
         )
@@ -1470,7 +1474,7 @@ async fn channel_file_and_attachment_record_limits_return_409_and_release() {
         Connection::open(&f.path)
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM files WHERE channel='lobby'",
+                "SELECT COUNT(*) FROM files WHERE channel='lobby-voice'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -1486,7 +1490,7 @@ async fn channel_file_and_attachment_record_limits_return_409_and_release() {
         for index in 0..4_999 {
             tx.execute(
                 "INSERT INTO attachments(id,channel,name,owner,size,ready,published,created,kind,mime,width,height,legacy)
-                 VALUES(?1,'lobby',?2,'seed-owner',0,1,1,0,'file','application/octet-stream',NULL,NULL,0)",
+                 VALUES(?1,'lobby-voice',?2,'seed-owner',0,1,1,0,'file','application/octet-stream',NULL,NULL,0)",
                 rusqlite::params![format!("seed-attach-{index}"), format!("seed-attach-{index:04}.bin")],
             )
             .unwrap();
@@ -1513,7 +1517,7 @@ async fn channel_file_and_attachment_record_limits_return_409_and_release() {
         Connection::open(&f.path)
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM attachments WHERE channel='lobby'",
+                "SELECT COUNT(*) FROM attachments WHERE channel='lobby-voice'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -1547,7 +1551,7 @@ async fn pending_attachment_limit_is_per_user_and_released() {
         for index in 0..19 {
             tx.execute(
                 "INSERT INTO attachments(id,channel,name,owner,size,ready,published,created,kind,mime,width,height,legacy)
-                 VALUES(?1,'lobby',?2,?3,0,1,0,0,'file','application/octet-stream',NULL,NULL,0)",
+                 VALUES(?1,'lobby-voice',?2,?3,0,1,0,0,'file','application/octet-stream',NULL,NULL,0)",
                 rusqlite::params![
                     format!("seed-pending-{index}"),
                     format!("seed-pending-{index:02}.bin"),
@@ -1642,7 +1646,10 @@ async fn ticket_limit_is_per_user_and_released_on_use_expiry_and_delete() {
     // Deleting the file invalidates all remaining tickets for it.
     let delete = f
         .http
-        .delete(format!("{}/api/ycall/files/lobby/{file_id}", f.origin))
+        .delete(format!(
+            "{}/api/ycall/files/lobby-voice/{file_id}",
+            f.origin
+        ))
         .header("authorization", format!("Bearer {}", f.admin_token))
         .send()
         .await

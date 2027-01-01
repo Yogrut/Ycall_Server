@@ -63,6 +63,10 @@ pub struct Channel {
     pub password_required: bool,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub is_default_text: bool,
+    #[serde(default)]
+    pub is_default_voice: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

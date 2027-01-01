@@ -310,7 +310,7 @@ async fn communication_runs_without_id_and_ignores_obsolete_account_configuratio
         }
         if index == 0 {
             let response = http
-                .put(format!("{base}/api/ycall/files/lobby/retained.txt"))
+                .put(format!("{base}/api/ycall/files/lobby-voice/retained.txt"))
                 .header("origin", "http://localhost:5173")
                 .bearer_auth(&session)
                 .body("preserved bytes")
@@ -324,7 +324,7 @@ async fn communication_runs_without_id_and_ignores_obsolete_account_configuratio
             );
         }
         let response = http
-            .get(format!("{base}/api/ycall/files/lobby"))
+            .get(format!("{base}/api/ycall/files/lobby-voice"))
             .header("origin", "http://localhost:5173")
             .bearer_auth(&session)
             .send()
@@ -527,7 +527,7 @@ async fn local_cli_recovery_and_code_revocation_are_persistent() {
     let store = Store::open(&fixture.dir.path().join("voice.sqlite3")).unwrap();
     assert!(store.identity(uid).await.unwrap().admin);
     assert!(store.identity(fixture.uid.clone()).await.unwrap().admin);
-    assert_eq!(store.channels().await.unwrap().len(), 2);
+    assert_eq!(store.channels().await.unwrap().len(), 3);
     assert!(store.bootstrap_privilege_code().await.unwrap().is_none());
     let path = fixture.dir.path().join("unclaimed.sqlite3");
     let store = Store::open(&path).unwrap();

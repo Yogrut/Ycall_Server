@@ -294,7 +294,7 @@ impl Fixture {
     }
 
     async fn upload(&self, name: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Response {
-        let path = format!("/api/ycall/attachments/lobby/{name}");
+        let path = format!("/api/ycall/attachments/lobby-voice/{name}");
         let headers: Vec<(&str, &str)> = content_type
             .map(|value| vec![("content-type", value)])
             .unwrap_or_default();
@@ -305,7 +305,7 @@ impl Fixture {
     async fn preview(&self, id: &str) -> Response {
         self.request(
             "GET",
-            &format!("/api/ycall/attachments/lobby/{id}/preview"),
+            &format!("/api/ycall/attachments/lobby-voice/{id}/preview"),
             &self.token,
             Body::empty(),
         )
@@ -315,7 +315,7 @@ impl Fixture {
     async fn thumbnail(&self, id: &str) -> Response {
         self.request(
             "GET",
-            &format!("/api/ycall/attachments/lobby/{id}/thumbnail"),
+            &format!("/api/ycall/attachments/lobby-voice/{id}/thumbnail"),
             &self.token,
             Body::empty(),
         )
@@ -326,7 +326,7 @@ impl Fixture {
         let ticket = value(
             self.request(
                 "POST",
-                &format!("/api/ycall/attachments/lobby/{id}/ticket"),
+                &format!("/api/ycall/attachments/lobby-voice/{id}/ticket"),
                 &self.token,
                 Body::empty(),
             )
@@ -639,7 +639,7 @@ async fn jpeg_thumbnail_applies_orientation_strips_exif_and_original_download_ke
     assert!(ok, "{message}");
     let page = page.unwrap();
     assert_eq!(page.scope, TextScope::Channel);
-    assert_eq!(page.channel.as_deref(), Some("lobby"));
+    assert_eq!(page.channel.as_deref(), Some("lobby-voice"));
     assert_eq!(page.next, None);
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0].text, "带说明的图片");
@@ -1030,7 +1030,7 @@ async fn attachment_size_limit_comes_from_chat_settings_and_rejections_leave_no_
     let limits = value(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty(),
         )
@@ -1051,7 +1051,7 @@ async fn attachment_size_limit_comes_from_chat_settings_and_rejections_leave_no_
     let limits = value(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty(),
         )
@@ -1098,7 +1098,7 @@ async fn attachment_size_limit_comes_from_chat_settings_and_rejections_leave_no_
     let response = f
         .request_with(
             "PUT",
-            "/api/ycall/attachments/lobby/declared.bin",
+            "/api/ycall/attachments/lobby-voice/declared.bin",
             &f.token,
             Body::from(vec![0; 1025]),
             &[("content-length", "1025")],
@@ -1184,7 +1184,7 @@ async fn attachment_size_limit_comes_from_chat_settings_and_rejections_leave_no_
     let limits = value(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty(),
         )

@@ -105,6 +105,13 @@ async fn seed_v17(path: &Path) -> String {
         [],
     )
     .unwrap();
+    db.execute_batch(
+        "DELETE FROM config WHERE key IN ('default_text_channel','default_voice_channel');
+         DELETE FROM channels WHERE id IN ('lobby-text','lobby-voice');
+         INSERT OR IGNORE INTO channels(id,name,kind,lifetime,position) VALUES('lobby','大厅','voice','permanent',0);
+         INSERT OR REPLACE INTO config(key,value) VALUES('default_channel','lobby');",
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO files(id,channel,directory,name,size,ready,created)
          VALUES('retained-file','lobby','/','retained.txt',4,1,1700000000)",
@@ -151,7 +158,7 @@ async fn hardening_environment_seeds_only_on_first_v18_migration_and_rolls_back_
         },
     };
     assert_eq!(store.hardening_settings().await.unwrap(), expected);
-    assert_eq!(version(&fresh), 18);
+    assert_eq!(version(&fresh), 19);
     assert_eq!(guest_caps(&fresh), BASIC_JSON);
     assert_eq!(guest_audit_count(&fresh), 1);
     drop(store);
@@ -186,7 +193,7 @@ async fn hardening_environment_seeds_only_on_first_v18_migration_and_rolls_back_
         },
     };
     assert_eq!(store.hardening_settings().await.unwrap(), upgraded_settings);
-    assert_eq!(version(&upgraded), 18);
+    assert_eq!(version(&upgraded), 19);
     assert_eq!(guest_caps(&upgraded), BASIC_JSON);
     assert_eq!(guest_audit_count(&upgraded), 1);
     assert_eq!(store.identity(uid.clone()).await.unwrap().uid, uid);
@@ -213,7 +220,7 @@ async fn hardening_environment_seeds_only_on_first_v18_migration_and_rolls_back_
         ("YCALL_TRANSFER_MAX_PER_USER", "99"),
     ]);
     let store = Store::open(&upgraded).unwrap();
-    assert_eq!(version(&upgraded), 18);
+    assert_eq!(version(&upgraded), 19);
     assert_eq!(store.hardening_settings().await.unwrap(), upgraded_settings);
     assert_eq!(guest_audit_count(&upgraded), 1);
     assert_eq!(
@@ -266,7 +273,7 @@ async fn hardening_environment_seeds_only_on_first_v18_migration_and_rolls_back_
     // 5. Clearing the environment lets the same database upgrade with defaults.
     clear_env();
     let store = Store::open(&invalid).unwrap();
-    assert_eq!(version(&invalid), 18);
+    assert_eq!(version(&invalid), 19);
     assert_eq!(
         store.hardening_settings().await.unwrap(),
         HardeningSettings::default()

@@ -3,7 +3,6 @@ use ycall_server::{
     protocol::Permissions,
     store::{AdminActor, Store},
 };
-
 // Test fixtures grant through ordinary server groups, never through the retired direct-grant API.
 pub trait TestPermissions {
     fn set_group_rights(

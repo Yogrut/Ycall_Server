@@ -621,7 +621,7 @@ async fn challenge_and_live_history_events_expose_seq_created_at_and_history_fie
     let (events, ok, message) = text(&mut sender.socket, "channel", "live channel hello").await;
     assert!(ok, "sending channel text failed: {message}");
     let live_text = find_event(&events, "text").clone();
-    assert_eq!(live_text["channel"], "lobby");
+    assert_eq!(live_text["channel"], "lobby-voice");
     assert_eq!(live_text["uid"], sender.uid.as_str());
     assert_eq!(live_text["nickname"], "sender");
     assert_eq!(live_text["text"], "live channel hello");
@@ -645,7 +645,7 @@ async fn challenge_and_live_history_events_expose_seq_created_at_and_history_fie
         .await
         .expect("channel history must be readable");
     assert_eq!(page.scope, "channel");
-    assert_eq!(page.channel.as_deref(), Some("lobby"));
+    assert_eq!(page.channel.as_deref(), Some("lobby-voice"));
     assert!(page.raw.get("channel").is_some());
     assert!(page.raw.get("next").is_some());
     assert!(
@@ -711,7 +711,7 @@ async fn challenge_and_live_history_events_expose_seq_created_at_and_history_fie
     // --- Attachment: upload alone creates no history; publishing writes one ---
     let png = tiny_png();
     let (status, uploaded) = f
-        .upload_attachment(&sender.token, "lobby", "live.png", &png)
+        .upload_attachment(&sender.token, "lobby-voice", "live.png", &png)
         .await;
     assert_eq!(status, StatusCode::OK, "upload failed: {uploaded}");
     let upload_entry: FileEntry = serde_json::from_value(uploaded).expect("upload FileEntry");
@@ -767,7 +767,7 @@ async fn challenge_and_live_history_events_expose_seq_created_at_and_history_fie
     let (events, ok, message) = publish(&mut sender.socket, &upload_entry.id, caption).await;
     assert!(ok, "publishing attachment failed: {message}");
     let live_attachment = find_event(&events, "attachment").clone();
-    assert_eq!(live_attachment["channel"], "lobby");
+    assert_eq!(live_attachment["channel"], "lobby-voice");
     assert_eq!(live_attachment["uid"], sender.uid.as_str());
     assert_eq!(live_attachment["nickname"], "sender");
     assert_eq!(live_attachment["text"], caption);
@@ -849,7 +849,7 @@ async fn history_persists_channel_server_and_attachment_messages_across_restart(
     // Attachment message with caption and a synthetic PNG.
     let png = tiny_png();
     let (status, uploaded) = f
-        .upload_attachment(&sender.token, "lobby", "persisted.png", &png)
+        .upload_attachment(&sender.token, "lobby-voice", "persisted.png", &png)
         .await;
     assert_eq!(status, StatusCode::OK, "upload failed: {uploaded}");
     let entry: FileEntry = serde_json::from_value(uploaded).expect("upload FileEntry");
@@ -922,7 +922,7 @@ async fn history_persists_channel_server_and_attachment_messages_across_restart(
         .await
         .expect("channel history after restart");
     assert_eq!(page.scope, "channel");
-    assert_eq!(page.channel.as_deref(), Some("lobby"));
+    assert_eq!(page.channel.as_deref(), Some("lobby-voice"));
     assert_eq!(page.next, None, "all channel messages fit on one page");
     assert_eq!(
         history_texts(&page),
@@ -968,7 +968,7 @@ async fn history_persists_channel_server_and_attachment_messages_across_restart(
     let ticket_response = f
         .request(
             "POST",
-            &format!("/api/ycall/attachments/lobby/{}/ticket", entry.id),
+            &format!("/api/ycall/attachments/lobby-voice/{}/ticket", entry.id),
             &sender.token,
             Body::empty(),
         )
@@ -1031,7 +1031,7 @@ async fn history_pagination_defaults_limits_and_cursor_walk() {
         .expect("empty channel history must succeed");
     assert!(empty.messages.is_empty());
     assert_eq!(empty.next, None);
-    assert_eq!(empty.channel.as_deref(), Some("lobby"));
+    assert_eq!(empty.channel.as_deref(), Some("lobby-voice"));
     assert_eq!(empty.scope, "channel");
     assert!(empty.raw["messages"].as_array().unwrap().is_empty());
     assert!(empty.raw.get("next").is_some());
@@ -1055,7 +1055,7 @@ async fn history_pagination_defaults_limits_and_cursor_walk() {
             insert_message(
                 &db,
                 "channel",
-                Some("lobby"),
+                Some("lobby-voice"),
                 "seed-user",
                 "seed",
                 &format!("message {index:03}"),
@@ -1067,7 +1067,7 @@ async fn history_pagination_defaults_limits_and_cursor_walk() {
         let db = sql(&f);
         let mut statement = db
             .prepare(
-                "SELECT seq FROM messages WHERE scope='channel' AND channel='lobby'
+                "SELECT seq FROM messages WHERE scope='channel' AND channel='lobby-voice'
                  ORDER BY created_at DESC, seq DESC",
             )
             .unwrap();
@@ -1210,7 +1210,7 @@ async fn channel_history_follows_current_channel_and_revocable_read_messages() {
         let lobby_one = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "lobby-one",
@@ -1219,7 +1219,7 @@ async fn channel_history_follows_current_channel_and_revocable_read_messages() {
         let lobby_two = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "lobby-two",
@@ -1228,7 +1228,7 @@ async fn channel_history_follows_current_channel_and_revocable_read_messages() {
         let lobby_three = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "lobby-three",
@@ -1285,7 +1285,7 @@ async fn channel_history_follows_current_channel_and_revocable_read_messages() {
         .await
         .expect("alice lobby history");
     assert_eq!(lobby.scope, "channel");
-    assert_eq!(lobby.channel.as_deref(), Some("lobby"));
+    assert_eq!(lobby.channel.as_deref(), Some("lobby-voice"));
     assert_eq!(
         history_texts(&lobby),
         vec!["lobby-three", "lobby-two", "lobby-one"]
@@ -1357,7 +1357,7 @@ async fn channel_history_follows_current_channel_and_revocable_read_messages() {
     let admin_lobby = history(&mut f.administrator.socket, "channel", None, Some(100))
         .await
         .expect("admin lobby history");
-    assert_eq!(admin_lobby.channel.as_deref(), Some("lobby"));
+    assert_eq!(admin_lobby.channel.as_deref(), Some("lobby-voice"));
     assert_eq!(
         history_texts(&admin_lobby),
         vec!["lobby-three", "lobby-two", "lobby-one"]
@@ -1488,7 +1488,8 @@ async fn channel_history_follows_current_channel_and_revocable_read_messages() {
         )
         .await;
     assert!(
-        f.assign_channel_group(&bob.uid, "lobby", &restricted).await,
+        f.assign_channel_group(&bob.uid, "lobby-voice", &restricted)
+            .await,
         "assigning the restricted channel group must succeed"
     );
     let denied = history(&mut bob.socket, "channel", None, None)
@@ -1517,7 +1518,7 @@ async fn history_hides_unpublished_attachments_and_other_channels_while_server_h
         let lobby_seq = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "lobby-visible",
@@ -1560,7 +1561,7 @@ async fn history_hides_unpublished_attachments_and_other_channels_while_server_h
         )
         .await;
     assert!(
-        f.assign_channel_group(&restricted.uid, "lobby", &restricted_group)
+        f.assign_channel_group(&restricted.uid, "lobby-voice", &restricted_group)
             .await
     );
 
@@ -1592,7 +1593,7 @@ async fn history_hides_unpublished_attachments_and_other_channels_while_server_h
     // appear in any history stream and its id must not leak.
     let png = tiny_png();
     let (status, uploaded) = f
-        .upload_attachment(&uploader.token, "lobby", "draft.png", &png)
+        .upload_attachment(&uploader.token, "lobby-voice", "draft.png", &png)
         .await;
     assert_eq!(status, StatusCode::OK, "upload failed: {uploaded}");
     let draft: FileEntry = serde_json::from_value(uploaded).expect("draft FileEntry");
@@ -1739,13 +1740,37 @@ async fn history_orders_same_millisecond_by_seq_and_old_pages_stay_stable() {
     // one millisecond. Timestamps deliberately do not follow insertion order.
     let (tie1, tie2, tie3, older1, older2, newest) = {
         let db = sql(&f);
-        let tie1 = insert_message(&db, "channel", Some("lobby"), "seed", "seed", "tie-1", base);
-        let tie2 = insert_message(&db, "channel", Some("lobby"), "seed", "seed", "tie-2", base);
-        let tie3 = insert_message(&db, "channel", Some("lobby"), "seed", "seed", "tie-3", base);
+        let tie1 = insert_message(
+            &db,
+            "channel",
+            Some("lobby-voice"),
+            "seed",
+            "seed",
+            "tie-1",
+            base,
+        );
+        let tie2 = insert_message(
+            &db,
+            "channel",
+            Some("lobby-voice"),
+            "seed",
+            "seed",
+            "tie-2",
+            base,
+        );
+        let tie3 = insert_message(
+            &db,
+            "channel",
+            Some("lobby-voice"),
+            "seed",
+            "seed",
+            "tie-3",
+            base,
+        );
         let older1 = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "older-1",
@@ -1754,7 +1779,7 @@ async fn history_orders_same_millisecond_by_seq_and_old_pages_stay_stable() {
         let older2 = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "older-2",
@@ -1763,7 +1788,7 @@ async fn history_orders_same_millisecond_by_seq_and_old_pages_stay_stable() {
         let newest = insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             "seed",
             "newest",
@@ -1820,7 +1845,7 @@ async fn history_orders_same_millisecond_by_seq_and_old_pages_stay_stable() {
         "cursor must use the URL-safe alphabet"
     );
     assert!(
-        !cursor.contains("lobby"),
+        !cursor.contains("lobby-voice"),
         "cursor must not expose the channel name in clear text"
     );
 
@@ -1907,7 +1932,7 @@ async fn history_byte_budget_truncates_pages_and_keeps_at_least_one_message() {
             expected.push(insert_message(
                 &db,
                 "channel",
-                Some("lobby"),
+                Some("lobby-voice"),
                 "seed",
                 "seed",
                 &big_text,
@@ -1991,7 +2016,7 @@ async fn history_byte_budget_truncates_pages_and_keeps_at_least_one_message() {
         insert_message(
             &db,
             "channel",
-            Some("lobby"),
+            Some("lobby-voice"),
             "seed",
             &"n".repeat(52_000),
             "oversized-single",

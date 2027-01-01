@@ -250,7 +250,7 @@ impl Fixture {
         let response = self
             .request(
                 "POST",
-                &format!("/api/ycall/files/lobby/{id}/ticket"),
+                &format!("/api/ycall/files/lobby-voice/{id}/ticket"),
                 token,
                 Body::empty(),
             )
@@ -349,7 +349,7 @@ async fn guest_defaults_allow_voice_read_and_list_but_reject_text_download_uploa
     let file = value(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/guest.txt",
+            "/api/ycall/files/lobby-voice/guest.txt",
             &f.token,
             Body::from("guest bytes"),
         )
@@ -367,7 +367,7 @@ async fn guest_defaults_allow_voice_read_and_list_but_reject_text_download_uploa
     );
     assert!(access.sources.iter().any(|s| s.id == "server-guests"));
     assert!(!access.admin);
-    let effective = access.permissions("lobby");
+    let effective = access.permissions("lobby-voice");
     assert!(effective.speak);
     assert!(
         !effective.text
@@ -378,13 +378,13 @@ async fn guest_defaults_allow_voice_read_and_list_but_reject_text_download_uploa
         "v18 guest baseline grants voice/read/list only"
     );
     let listed = f
-        .request("GET", "/api/ycall/files/lobby", &token, Body::empty())
+        .request("GET", "/api/ycall/files/lobby-voice", &token, Body::empty())
         .await;
     assert_eq!(listed.status(), StatusCode::OK);
     let ticket = f
         .request(
             "POST",
-            &format!("/api/ycall/files/lobby/{id}/ticket"),
+            &format!("/api/ycall/files/lobby-voice/{id}/ticket"),
             &token,
             Body::empty(),
         )
@@ -395,8 +395,8 @@ async fn guest_defaults_allow_voice_read_and_list_but_reject_text_download_uploa
         "guest Text/Download defaults are off; only listing/reading remains"
     );
     for path in [
-        "/api/ycall/files/lobby/denied.txt",
-        "/api/ycall/attachments/lobby/denied.txt",
+        "/api/ycall/files/lobby-voice/denied.txt",
+        "/api/ycall/attachments/lobby-voice/denied.txt",
     ] {
         assert_eq!(
             f.request("PUT", path, &token, Body::from("denied"))
@@ -406,16 +406,21 @@ async fn guest_defaults_allow_voice_read_and_list_but_reject_text_download_uploa
         );
     }
     assert_eq!(
-        f.request("GET", "/api/ycall/attachments/lobby", &token, Body::empty())
-            .await
-            .status(),
+        f.request(
+            "GET",
+            "/api/ycall/attachments/lobby-voice",
+            &token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::FORBIDDEN,
         "attachment upload limits require Text + AttachFiles"
     );
     assert_eq!(
         f.request(
             "DELETE",
-            &format!("/api/ycall/files/lobby/{id}"),
+            &format!("/api/ycall/files/lobby-voice/{id}"),
             &token,
             Body::empty()
         )
@@ -470,13 +475,13 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/kept.txt",
+            "/api/ycall/files/lobby-voice/kept.txt",
             &f.token,
             Body::from("original"),
         )
         .await;
     let id = value(response).await["id"].as_str().unwrap().to_owned();
-    let path = format!("/api/ycall/files/lobby/{id}");
+    let path = format!("/api/ycall/files/lobby-voice/{id}");
     let link = f.ticket(&f.token, &id).await;
     assert_eq!(
         f.request("DELETE", &path, &f.token, Body::empty())
@@ -496,7 +501,7 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     let attachment = value(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/kept.txt",
+            "/api/ycall/attachments/lobby-voice/kept.txt",
             &f.token,
             Body::from("message"),
         )
@@ -519,7 +524,7 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     assert_eq!(
         f.request(
             "DELETE",
-            &format!("/api/ycall/files/lobby/{attachment_id}"),
+            &format!("/api/ycall/files/lobby-voice/{attachment_id}"),
             &f.token,
             Body::empty()
         )
@@ -535,7 +540,7 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     );
     loop {
         if let Event::FileDeleted { channel, file } = event(&mut f.socket).await {
-            assert_eq!(channel, "lobby");
+            assert_eq!(channel, "lobby-voice");
             assert_eq!(file, id);
             break;
         }
@@ -551,8 +556,13 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
         StatusCode::NOT_FOUND
     );
     let page = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     assert!(page["files"].as_array().unwrap().is_empty());
@@ -563,7 +573,7 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/kept.txt",
+            "/api/ycall/files/lobby-voice/kept.txt",
             &f.token,
             Body::from("replacement")
         )
@@ -579,15 +589,20 @@ async fn file_delete_requires_its_own_permission_invalidates_links_and_keeps_mes
     );
     f.set_group_rights(&f.uid, true, true).await; // The fixture group no longer includes DeleteFiles.
     let listed = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     let replacement = listed["files"][0]["id"].as_str().unwrap();
     assert_eq!(
         f.request(
             "DELETE",
-            &format!("/api/ycall/files/lobby/{replacement}"),
+            &format!("/api/ycall/files/lobby-voice/{replacement}"),
             &f.token,
             Body::empty()
         )
@@ -613,7 +628,7 @@ async fn deleting_a_file_stops_its_active_download_and_preserves_other_objects()
     let file = value(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/stream.bin",
+            "/api/ycall/files/lobby-voice/stream.bin",
             &f.token,
             Body::from(vec![1u8; 65536]),
         )
@@ -628,7 +643,7 @@ async fn deleting_a_file_stops_its_active_download_and_preserves_other_objects()
     assert_eq!(
         f.request(
             "DELETE",
-            &format!("/api/ycall/files/lobby/{id}"),
+            &format!("/api/ycall/files/lobby-voice/{id}"),
             &f.token,
             Body::empty()
         )
@@ -652,7 +667,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/same.png",
+            "/api/ycall/attachments/lobby-voice/same.png",
             &f.token,
             Body::from("denied")
         )
@@ -683,7 +698,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
         let response = f
             .request(
                 "PUT",
-                "/api/ycall/attachments/lobby/same.png",
+                "/api/ycall/attachments/lobby-voice/same.png",
                 &f.token,
                 Body::from(bytes.clone()),
             )
@@ -698,7 +713,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
     let channel_file = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/same.png",
+            "/api/ycall/files/lobby-voice/same.png",
             &f.token,
             Body::from("channel file"),
         )
@@ -707,7 +722,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
     let channel_id = value(channel_file).await["id"].as_str().unwrap().to_owned();
     assert!(!post_attachment(&mut f.socket, &channel_id, "wrong-kind").await);
     let id = &ids[0];
-    let preview = format!("/api/ycall/attachments/lobby/{id}/preview");
+    let preview = format!("/api/ycall/attachments/lobby-voice/{id}/preview");
     assert_eq!(
         f.request("GET", &preview, &f.token, Body::empty())
             .await
@@ -728,8 +743,8 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
     let thumbnail = image::load_from_memory(&preview_bytes).unwrap();
     assert_eq!((thumbnail.width(), thumbnail.height()), (8, 6));
     for path in [
-        format!("/api/ycall/files/lobby/{id}/preview"),
-        format!("/api/ycall/attachments/lobby/{channel_id}/preview"),
+        format!("/api/ycall/files/lobby-voice/{id}/preview"),
+        format!("/api/ycall/attachments/lobby-voice/{channel_id}/preview"),
     ] {
         assert_eq!(
             f.request("GET", &path, &f.token, Body::empty())
@@ -739,8 +754,13 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
         );
     }
     let page = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     assert_eq!(page["files"].as_array().unwrap().len(), 1);
@@ -748,7 +768,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
     let limits = value(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty(),
         )
@@ -762,7 +782,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
     let ticket = value(
         f.request(
             "POST",
-            &format!("/api/ycall/attachments/lobby/{id}/ticket"),
+            &format!("/api/ycall/attachments/lobby-voice/{id}/ticket"),
             &f.token,
             Body::empty(),
         )
@@ -812,7 +832,7 @@ async fn message_attachments_are_independent_owned_and_published_before_preview_
 #[tokio::test]
 async fn permissions_size_collision_ticket_and_download_bytes_are_enforced() {
     let f = Fixture::new().await;
-    let path = "/api/ycall/files/lobby";
+    let path = "/api/ycall/files/lobby-voice";
     assert_eq!(
         f.request("GET", path, "forged", Body::empty())
             .await
@@ -963,7 +983,7 @@ async fn cancelled_or_revoked_uploads_cleanup_owned_resources() {
             tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(1);
         let stream =
             futures::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|v| (v, rx)) });
-        let request = Request::put("/api/ycall/files/lobby/pending.txt")
+        let request = Request::put("/api/ycall/files/lobby-voice/pending.txt")
             .header("authorization", format!("Bearer {}", f.token))
             .body(Body::from_stream(stream))
             .unwrap();
@@ -981,8 +1001,13 @@ async fn cancelled_or_revoked_uploads_cleanup_owned_resources() {
         }
         f.wait_pending(0).await;
         let listed = value(
-            f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-                .await,
+            f.request(
+                "GET",
+                "/api/ycall/files/lobby-voice",
+                &f.token,
+                Body::empty(),
+            )
+            .await,
         )
         .await;
         assert_eq!(listed["files"], json!([]));
@@ -1022,7 +1047,7 @@ async fn interrupted_http_uploads_release_capacity_and_allow_same_name_retry() {
     for index in 0..4 {
         let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
         let request = format!(
-            "PUT /api/ycall/files/lobby/interrupted-{index}.txt HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: 1024\r\n\r\npartial",
+            "PUT /api/ycall/files/lobby-voice/interrupted-{index}.txt HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: 1024\r\n\r\npartial",
             f.token,
         );
         socket.write_all(request.as_bytes()).await.unwrap();
@@ -1032,7 +1057,7 @@ async fn interrupted_http_uploads_release_capacity_and_allow_same_name_retry() {
     let busy = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/fifth.txt",
+            "/api/ycall/files/lobby-voice/fifth.txt",
             &f.token,
             Body::empty(),
         )
@@ -1075,7 +1100,7 @@ async fn interrupted_http_uploads_release_capacity_and_allow_same_name_retry() {
     let retry = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/interrupted-3.txt",
+            "/api/ycall/files/lobby-voice/interrupted-3.txt",
             &f.token,
             Body::from("complete"),
         )
@@ -1109,7 +1134,7 @@ async fn failed_file_index_commit_removes_object_and_retry_preserves_existing_fi
     let kept = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/kept.txt",
+            "/api/ycall/files/lobby-voice/kept.txt",
             &f.token,
             Body::from("keep"),
         )
@@ -1123,7 +1148,7 @@ async fn failed_file_index_commit_removes_object_and_retry_preserves_existing_fi
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/failed.txt",
+            "/api/ycall/files/lobby-voice/failed.txt",
             &f.token,
             Body::from("not committed"),
         )
@@ -1145,15 +1170,20 @@ async fn failed_file_index_commit_removes_object_and_retry_preserves_existing_fi
     let retry = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/failed.txt",
+            "/api/ycall/files/lobby-voice/failed.txt",
             &f.token,
             Body::from("recovered"),
         )
         .await;
     assert_eq!(retry.status(), StatusCode::OK);
     let listed = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     assert_eq!(listed["files"].as_array().unwrap().len(), 2);
@@ -1167,7 +1197,7 @@ async fn missing_or_truncated_download_objects_fail_without_exhausting_transfer_
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/data.txt",
+            "/api/ycall/files/lobby-voice/data.txt",
             &f.token,
             Body::from("original"),
         )
@@ -1224,13 +1254,13 @@ async fn multiple_connections_share_upload_and_download_bandwidth() {
     let (a, b) = tokio::join!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/a.txt",
+            "/api/ycall/files/lobby-voice/a.txt",
             &f.token,
             Body::from("abcd")
         ),
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/b.txt",
+            "/api/ycall/files/lobby-voice/b.txt",
             &token,
             Body::from("efgh")
         )
@@ -1291,21 +1321,21 @@ async fn incomplete_objects_recover_on_restart_and_storage_has_one_owner() {
     std::fs::write(root.join(&id), "incomplete").unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "INSERT INTO files(id,channel,name) VALUES(?1,'lobby','incomplete')",
+        "INSERT INTO files(id,channel,name) VALUES(?1,'lobby-voice','incomplete')",
         [&id],
     )
     .unwrap();
     let deleting = uuid::Uuid::new_v4().to_string();
     std::fs::write(root.join(&deleting), "interrupted deletion").unwrap();
     conn.execute(
-        "INSERT INTO files(id,channel,name,ready) VALUES(?1,'lobby','deleting',-1)",
+        "INSERT INTO files(id,channel,name,ready) VALUES(?1,'lobby-voice','deleting',-1)",
         [&deleting],
     )
     .unwrap();
     let attachment = uuid::Uuid::new_v4().to_string();
     std::fs::write(root.join(&attachment), "unfinished attachment").unwrap();
     conn.execute(
-        "INSERT INTO attachments(id,channel,name,owner) VALUES(?1,'lobby','unfinished','fixture')",
+        "INSERT INTO attachments(id,channel,name,owner) VALUES(?1,'lobby-voice','unfinished','fixture')",
         [&attachment],
     )
     .unwrap();
@@ -1336,7 +1366,7 @@ async fn download_revocation_and_shutdown_cancel_workers_even_without_body_reads
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/binary.bin",
+            "/api/ycall/files/lobby-voice/binary.bin",
             &f.token,
             Body::from(bytes.clone()),
         )
@@ -1407,7 +1437,7 @@ async fn channel_change_cancels_upload_and_backup_restores_completed_files() {
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/kept.txt",
+            "/api/ycall/files/lobby-voice/kept.txt",
             &f.token,
             Body::from("kept"),
         )
@@ -1429,13 +1459,13 @@ async fn channel_change_cancels_upload_and_backup_restores_completed_files() {
         .await
         .unwrap()
         .into_iter()
-        .find(|c| c.id != "lobby")
+        .find(|c| c.id != "lobby-voice")
         .unwrap()
         .id;
     let (tx, rx) =
         tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(1);
     let stream = futures::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|v| (v, rx)) });
-    let request = Request::put("/api/ycall/files/lobby/pending.txt")
+    let request = Request::put("/api/ycall/files/lobby-voice/pending.txt")
         .header("authorization", format!("Bearer {}", f.token))
         .body(Body::from_stream(stream))
         .unwrap();
@@ -1463,9 +1493,14 @@ async fn channel_change_cancels_upload_and_backup_restores_completed_files() {
     assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::FORBIDDEN);
     f.wait_pending(0).await;
     assert_eq!(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await
-            .status(),
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::FORBIDDEN
     );
     f.app.drain().await.unwrap();
@@ -1500,6 +1535,8 @@ async fn v2_migration_preserves_identity_and_existing_grants_without_file_privil
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute("UPDATE identities SET text=1 WHERE uid=?1", [&user.uid])
         .unwrap();
+    // Simulate a real v2 database: only the legacy lobby channel/default existed.
+    conn.execute_batch("DELETE FROM config WHERE key IN ('default_text_channel','default_voice_channel'); INSERT INTO config(key,value) VALUES('default_channel','lobby'); DELETE FROM channels; INSERT INTO channels(id,name) VALUES('lobby','大厅');").unwrap();
     conn.execute_batch("ALTER TABLE attachments DROP COLUMN created; ALTER TABLE channels DROP COLUMN kind; ALTER TABLE channels DROP COLUMN password_hash; ALTER TABLE identities DROP COLUMN upload; ALTER TABLE identities DROP COLUMN download; DROP TABLE files; ALTER TABLE channels DROP COLUMN audio_bitrate; PRAGMA user_version=2;").unwrap();
     drop(conn);
     drop(store);
@@ -1540,7 +1577,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
         let response = f
             .request(
                 "PUT",
-                &format!("/api/ycall/files/lobby/image-{index}.jpg"),
+                &format!("/api/ycall/files/lobby-voice/image-{index}.jpg"),
                 &f.token,
                 Body::from(bytes.clone()),
             )
@@ -1548,7 +1585,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
         assert_eq!(response.status(), StatusCode::OK);
         let entry = value(response).await;
         let id = entry["id"].as_str().unwrap();
-        let path = format!("/api/ycall/files/lobby/{id}/preview");
+        let path = format!("/api/ycall/files/lobby-voice/{id}/preview");
         assert_eq!(
             f.request("GET", &path, &f.token, Body::empty())
                 .await
@@ -1615,7 +1652,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
     let response = f
         .request(
             "PUT",
-            "/api/ycall/attachments/lobby/message.png",
+            "/api/ycall/attachments/lobby-voice/message.png",
             &f.token,
             Body::from("attachment"),
         )
@@ -1661,7 +1698,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
                 assert!(!seen, "one attachment and caption produce only one event");
                 assert_eq!(text, "image caption");
                 assert_eq!(uid, f.uid);
-                assert_eq!(channel, "lobby");
+                assert_eq!(channel, "lobby-voice");
                 assert_eq!(file.id, id);
                 seen = true;
             }
@@ -1704,7 +1741,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
         let response = f
             .request(
                 "PUT",
-                &format!("/api/ycall/files/lobby/{name}"),
+                &format!("/api/ycall/files/lobby-voice/{name}"),
                 &f.token,
                 Body::from(bytes.to_vec()),
             )
@@ -1714,7 +1751,7 @@ async fn attachment_messages_and_image_previews_use_channel_and_live_permissions
         let response = f
             .request(
                 "GET",
-                &format!("/api/ycall/files/lobby/{id}/preview"),
+                &format!("/api/ycall/files/lobby-voice/{id}/preview"),
                 &f.token,
                 Body::empty(),
             )
@@ -1782,7 +1819,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
         .await
         .unwrap()
         .into_iter()
-        .find(|c| c.id != "lobby")
+        .find(|c| c.id != "lobby-voice")
         .unwrap()
         .id;
     other
@@ -1809,7 +1846,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/wide.png",
+            "/api/ycall/files/lobby-voice/wide.png",
             &f.token,
             Body::from(bytes.clone()),
         )
@@ -1819,7 +1856,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
     let preview = f
         .request(
             "GET",
-            &format!("/api/ycall/files/lobby/{id}/preview"),
+            &format!("/api/ycall/files/lobby-voice/{id}/preview"),
             &f.token,
             Body::empty(),
         )
@@ -1839,7 +1876,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
     let response = f
         .request(
             "PUT",
-            "/api/ycall/attachments/lobby/wide.png",
+            "/api/ycall/attachments/lobby-voice/wide.png",
             &f.token,
             Body::from(bytes),
         )
@@ -1856,7 +1893,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
     let response = f
         .request(
             "PUT",
-            "/api/ycall/attachments/lobby/small.png",
+            "/api/ycall/attachments/lobby-voice/small.png",
             &f.token,
             Body::from(encoded.into_inner()),
         )
@@ -1901,7 +1938,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
     let response = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/large.png",
+            "/api/ycall/files/lobby-voice/large.png",
             &f.token,
             Body::from(oversized),
         )
@@ -1911,7 +1948,7 @@ async fn attachments_stay_in_the_channel_and_preview_limits_do_not_block_origina
     assert_eq!(
         f.request(
             "GET",
-            &format!("/api/ycall/files/lobby/{id}/preview"),
+            &format!("/api/ycall/files/lobby-voice/{id}/preview"),
             &f.token,
             Body::empty()
         )
@@ -2006,9 +2043,14 @@ async fn failed_private_channel_join_cannot_read_or_upload_its_files() {
         StatusCode::OK
     );
     assert_eq!(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await
-            .status(),
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::FORBIDDEN
     );
     f.close().await;
@@ -2021,7 +2063,7 @@ async fn large_uploads_use_the_configured_limit_over_real_http() {
     let origin = f.url.trim_end_matches("/api/ycall/ws");
     let data = vec![42u8; 17 * 1024 * 1024 + 1];
     let response = http
-        .put(format!("{origin}/api/ycall/files/lobby/large.zip"))
+        .put(format!("{origin}/api/ycall/files/lobby-voice/large.zip"))
         .bearer_auth(&f.token)
         .body(data.clone())
         .send()
@@ -2048,7 +2090,7 @@ async fn large_uploads_use_the_configured_limit_over_real_http() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let address = origin.trim_start_matches("http://");
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    socket.write_all(format!("PUT /api/ycall/files/lobby/rejected.zip HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",f.token,data.len()).as_bytes()).await.unwrap();
+    socket.write_all(format!("PUT /api/ycall/files/lobby-voice/rejected.zip HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",f.token,data.len()).as_bytes()).await.unwrap();
     let mut rejection = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut rejection))
         .await
@@ -2058,7 +2100,12 @@ async fn large_uploads_use_the_configured_limit_over_real_http() {
     assert!(rejection.starts_with("HTTP/1.1 413"), "{rejection}");
     assert!(rejection.contains("文件超过单文件大小上限"));
     let page = f
-        .request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
+        .request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
         .await;
     let page = value(page).await;
     assert_eq!(page["files"].as_array().unwrap().len(), 1);
@@ -2075,7 +2122,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/ycall/folders/lobby")
+                    .uri("/api/ycall/folders/lobby-voice")
                     .header("authorization", format!("Bearer {}", f.token))
                     .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
@@ -2115,7 +2162,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/same.txt",
+            "/api/ycall/files/lobby-voice/same.txt",
             &f.token,
             Body::from("root")
         )
@@ -2126,7 +2173,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     let uploaded = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/same.txt?directory=%2F%E8%B5%84%E6%96%99",
+            "/api/ycall/files/lobby-voice/same.txt?directory=%2F%E8%B5%84%E6%96%99",
             &f.token,
             Body::from("nested"),
         )
@@ -2134,8 +2181,13 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     assert_eq!(uploaded.status(), StatusCode::OK);
     let entry = value(uploaded).await;
     let root = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     assert_eq!(root["directory"], "/");
@@ -2145,7 +2197,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     let nested = value(
         f.request(
             "GET",
-            "/api/ycall/files/lobby?directory=%2F%E8%B5%84%E6%96%99&search=SaMe",
+            "/api/ycall/files/lobby-voice?directory=%2F%E8%B5%84%E6%96%99&search=SaMe",
             &f.token,
             Body::empty(),
         )
@@ -2157,7 +2209,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     let no_match = value(
         f.request(
             "GET",
-            "/api/ycall/files/lobby?directory=%2F%E8%B5%84%E6%96%99&search=absent",
+            "/api/ycall/files/lobby-voice?directory=%2F%E8%B5%84%E6%96%99&search=absent",
             &f.token,
             Body::empty(),
         )
@@ -2182,7 +2234,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/%E8%B5%84%E6%96%99",
+            "/api/ycall/files/lobby-voice/%E8%B5%84%E6%96%99",
             &f.token,
             Body::from("bad")
         )
@@ -2190,7 +2242,7 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
         .status(),
         StatusCode::CONFLICT
     );
-    let folder_path = "/api/ycall/folders/lobby?directory=%2F%E8%B5%84%E6%96%99";
+    let folder_path = "/api/ycall/folders/lobby-voice?directory=%2F%E8%B5%84%E6%96%99";
     assert_eq!(
         f.request("DELETE", folder_path, &f.token, Body::empty())
             .await
@@ -2212,11 +2264,11 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(f.request("DELETE","/api/ycall/folders/lobby?directory=%2F%E8%B5%84%E6%96%99%2F%E5%AD%90%E7%9B%AE%E5%BD%95",&f.token,Body::empty()).await.status(),StatusCode::NO_CONTENT);
+    assert_eq!(f.request("DELETE","/api/ycall/folders/lobby-voice?directory=%2F%E8%B5%84%E6%96%99%2F%E5%AD%90%E7%9B%AE%E5%BD%95",&f.token,Body::empty()).await.status(),StatusCode::NO_CONTENT);
     assert_eq!(
         f.request(
             "DELETE",
-            "/api/ycall/folders/lobby?directory=%2F",
+            "/api/ycall/folders/lobby-voice?directory=%2F",
             &f.token,
             Body::empty()
         )
@@ -2227,7 +2279,10 @@ async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     assert_eq!(
         f.request(
             "DELETE",
-            &format!("/api/ycall/files/lobby/{}", entry["id"].as_str().unwrap()),
+            &format!(
+                "/api/ycall/files/lobby-voice/{}",
+                entry["id"].as_str().unwrap()
+            ),
             &f.token,
             Body::empty()
         )
@@ -2255,26 +2310,26 @@ async fn folder_listing_keeps_pagination_and_search_inside_the_selected_director
     let mut db = rusqlite::Connection::open(f._dir.path().join("server.sqlite3")).unwrap();
     let tx = db.transaction().unwrap();
     tx.execute_batch(
-        "INSERT INTO folders VALUES('lobby','/docs','/','docs');
-        INSERT INTO folders VALUES('lobby','/other','/','other');
-        INSERT INTO folders VALUES('lobby','/docs/Note10 plans','/docs','Note10 plans');",
+        "INSERT INTO folders VALUES('lobby-voice','/docs','/','docs');
+        INSERT INTO folders VALUES('lobby-voice','/other','/','other');
+        INSERT INTO folders VALUES('lobby-voice','/docs/Note10 plans','/docs','Note10 plans');",
     )
     .unwrap();
     for i in 0..102 {
         tx.execute(
-            "INSERT INTO files(id,channel,directory,name,ready) VALUES(?1,'lobby','/docs',?2,1)",
+            "INSERT INTO files(id,channel,directory,name,ready) VALUES(?1,'lobby-voice','/docs',?2,1)",
             rusqlite::params![uuid::Uuid::new_v4().to_string(), format!("Note{i:03}.txt")],
         )
         .unwrap();
     }
-    tx.execute("INSERT INTO files(id,channel,directory,name,ready) VALUES(?1,'lobby','/', 'root-only.txt',1)",[uuid::Uuid::new_v4().to_string()]).unwrap();
-    tx.execute("INSERT INTO files(id,channel,directory,name,ready) VALUES(?1,'lobby','/other','other-only.txt',1)",[uuid::Uuid::new_v4().to_string()]).unwrap();
+    tx.execute("INSERT INTO files(id,channel,directory,name,ready) VALUES(?1,'lobby-voice','/', 'root-only.txt',1)",[uuid::Uuid::new_v4().to_string()]).unwrap();
+    tx.execute("INSERT INTO files(id,channel,directory,name,ready) VALUES(?1,'lobby-voice','/other','other-only.txt',1)",[uuid::Uuid::new_v4().to_string()]).unwrap();
     tx.commit().unwrap();
     drop(db);
     let page = value(
         f.request(
             "GET",
-            "/api/ycall/files/lobby?directory=%2Fdocs",
+            "/api/ycall/files/lobby-voice?directory=%2Fdocs",
             &f.token,
             Body::empty(),
         )
@@ -2286,7 +2341,7 @@ async fn folder_listing_keeps_pagination_and_search_inside_the_selected_director
     let second = value(
         f.request(
             "GET",
-            "/api/ycall/files/lobby?directory=%2Fdocs&after=Note099.txt",
+            "/api/ycall/files/lobby-voice?directory=%2Fdocs&after=Note099.txt",
             &f.token,
             Body::empty(),
         )
@@ -2298,7 +2353,7 @@ async fn folder_listing_keeps_pagination_and_search_inside_the_selected_director
     let search = value(
         f.request(
             "GET",
-            "/api/ycall/files/lobby?directory=%2Fdocs&search=note10",
+            "/api/ycall/files/lobby-voice?directory=%2Fdocs&search=note10",
             &f.token,
             Body::empty(),
         )
@@ -2308,8 +2363,13 @@ async fn folder_listing_keeps_pagination_and_search_inside_the_selected_director
     assert_eq!(search["files"].as_array().unwrap().len(), 2);
     assert_eq!(search["folders"], json!(["Note10 plans"]));
     let root = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     assert_eq!(root["files"].as_array().unwrap().len(), 1);
@@ -2332,7 +2392,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     assert_eq!(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty()
         )
@@ -2344,7 +2404,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/no-attach.txt",
+            "/api/ycall/attachments/lobby-voice/no-attach.txt",
             &f.token,
             Body::from("x")
         )
@@ -2355,7 +2415,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/denied.txt",
+            "/api/ycall/files/lobby-voice/denied.txt",
             &f.token,
             Body::from("x")
         )
@@ -2393,7 +2453,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     let limits = value(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty(),
         )
@@ -2406,7 +2466,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     let response = f
         .request(
             "PUT",
-            "/api/ycall/attachments/lobby/message.txt",
+            "/api/ycall/attachments/lobby-voice/message.txt",
             &f.token,
             Body::from("message attachment"),
         )
@@ -2418,7 +2478,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/denied.txt",
+            "/api/ycall/files/lobby-voice/denied.txt",
             &f.token,
             Body::from("x")
         )
@@ -2429,7 +2489,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     let link = value(
         f.request(
             "POST",
-            &format!("/api/ycall/attachments/lobby/{id}/ticket"),
+            &format!("/api/ycall/attachments/lobby-voice/{id}/ticket"),
             &f.token,
             Body::empty(),
         )
@@ -2445,15 +2505,20 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
         b"message attachment"
     );
     let page = value(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await,
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty(),
+        )
+        .await,
     )
     .await;
     assert!(page["files"].as_array().unwrap().is_empty());
     let response = f
         .request(
             "PUT",
-            "/api/ycall/attachments/lobby/oversize.bin",
+            "/api/ycall/attachments/lobby-voice/oversize.bin",
             &f.token,
             Body::from(vec![0; 1025]),
         )
@@ -2473,7 +2538,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/no-text.bin",
+            "/api/ycall/attachments/lobby-voice/no-text.bin",
             &f.token,
             Body::from("x")
         )
@@ -2484,7 +2549,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     let file = value(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/allowed.txt",
+            "/api/ycall/files/lobby-voice/allowed.txt",
             &f.token,
             Body::from("x"),
         )
@@ -2504,7 +2569,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/no-attach-again.bin",
+            "/api/ycall/attachments/lobby-voice/no-attach-again.bin",
             &f.token,
             Body::from("x")
         )
@@ -2515,7 +2580,7 @@ async fn attachment_limits_and_channel_file_permissions_are_independent() {
     let file = value(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/allowed-again.txt",
+            "/api/ycall/files/lobby-voice/allowed-again.txt",
             &f.token,
             Body::from("x"),
         )
@@ -2541,7 +2606,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     let never = value(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/never.txt",
+            "/api/ycall/attachments/lobby-voice/never.txt",
             &f.token,
             Body::from("ok"),
         )
@@ -2554,7 +2619,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     let retry = value(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/retry.txt",
+            "/api/ycall/attachments/lobby-voice/retry.txt",
             &f.token,
             Body::from("retry"),
         )
@@ -2576,7 +2641,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/no-attach.bin",
+            "/api/ycall/attachments/lobby-voice/no-attach.bin",
             &f.token,
             Body::from("x")
         )
@@ -2589,7 +2654,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/upload-only.txt",
+            "/api/ycall/files/lobby-voice/upload-only.txt",
             &f.token,
             Body::from("x")
         )
@@ -2611,7 +2676,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     assert_eq!(
         f.request(
             "GET",
-            "/api/ycall/attachments/lobby",
+            "/api/ycall/attachments/lobby-voice",
             &f.token,
             Body::empty()
         )
@@ -2622,7 +2687,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/no-text.bin",
+            "/api/ycall/attachments/lobby-voice/no-text.bin",
             &f.token,
             Body::from("x")
         )
@@ -2653,7 +2718,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/upload-with-text-off.txt",
+            "/api/ycall/files/lobby-voice/upload-with-text-off.txt",
             &f.token,
             Body::from("x")
         )
@@ -2677,7 +2742,7 @@ async fn attachment_permission_matrix_is_separate_from_text_and_upload() {
     assert_eq!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/denied-again.txt",
+            "/api/ycall/files/lobby-voice/denied-again.txt",
             &f.token,
             Body::from("x")
         )
@@ -2714,13 +2779,13 @@ async fn attachments_share_file_upload_and_download_bandwidth() {
     let (channel, attachment) = tokio::join!(
         f.request(
             "PUT",
-            "/api/ycall/files/lobby/shared.bin",
+            "/api/ycall/files/lobby-voice/shared.bin",
             &f.token,
             Body::from(channel_bytes.clone())
         ),
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/shared.bin",
+            "/api/ycall/attachments/lobby-voice/shared.bin",
             &f.token,
             Body::from(attachment_bytes.clone())
         )
@@ -2740,7 +2805,7 @@ async fn attachments_share_file_upload_and_download_bandwidth() {
     let attachment_link = value(
         f.request(
             "POST",
-            &format!("/api/ycall/attachments/lobby/{attachment_id}/ticket"),
+            &format!("/api/ycall/attachments/lobby-voice/{attachment_id}/ticket"),
             &f.token,
             Body::empty(),
         )
@@ -2795,7 +2860,7 @@ async fn attachment_publish_shares_the_text_message_rate_limit() {
     let entry = value(
         f.request(
             "PUT",
-            "/api/ycall/attachments/lobby/limited-publish.txt",
+            "/api/ycall/attachments/lobby-voice/limited-publish.txt",
             &f.token,
             Body::from("x"),
         )
@@ -2890,7 +2955,7 @@ async fn upload_and_message_revocations_cancel_only_their_own_streams() {
                 .oneshot(
                     Request::builder()
                         .method("PUT")
-                        .uri(format!("/api/ycall/attachments/lobby/{upload_name}"))
+                        .uri(format!("/api/ycall/attachments/lobby-voice/{upload_name}"))
                         .header("authorization", format!("Bearer {token}"))
                         .header("origin", "http://localhost:5173")
                         .body(Body::from_stream(stream))
@@ -2976,21 +3041,26 @@ async fn channel_groups_separate_file_listing_upload_rename_and_cancel_revoked_s
         .unwrap()
         .id;
     assert_eq!(
-        f.admin(json!({"type":"channel_group","uid":f.uid,"channel":"lobby","group":group}))
+        f.admin(json!({"type":"channel_group","uid":f.uid,"channel":"lobby-voice","group":group}))
             .await
             .status(),
         StatusCode::OK
     );
     assert_eq!(
-        f.request("GET", "/api/ycall/files/lobby", &f.token, Body::empty())
-            .await
-            .status(),
+        f.request(
+            "GET",
+            "/api/ycall/files/lobby-voice",
+            &f.token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
         f.request(
             "GET",
-            "/api/ycall/upload-limits/lobby",
+            "/api/ycall/upload-limits/lobby-voice",
             &f.token,
             Body::empty()
         )
@@ -3001,7 +3071,7 @@ async fn channel_groups_separate_file_listing_upload_rename_and_cancel_revoked_s
     let r = f
         .request(
             "PUT",
-            "/api/ycall/files/lobby/original.txt",
+            "/api/ycall/files/lobby-voice/original.txt",
             &f.token,
             Body::from("preserved bytes"),
         )
@@ -3011,7 +3081,7 @@ async fn channel_groups_separate_file_listing_upload_rename_and_cancel_revoked_s
     let rename = |name: &str| {
         Request::builder()
             .method("POST")
-            .uri(format!("/api/ycall/files/lobby/{id}/rename"))
+            .uri(format!("/api/ycall/files/lobby-voice/{id}/rename"))
             .header("authorization", format!("Bearer {}", f.token))
             .header("origin", "http://localhost:5173")
             .header("content-type", "application/json")
@@ -3048,7 +3118,7 @@ async fn channel_groups_separate_file_listing_upload_rename_and_cancel_revoked_s
             .oneshot(
                 Request::builder()
                     .method("PUT")
-                    .uri("/api/ycall/files/lobby/pending.bin")
+                    .uri("/api/ycall/files/lobby-voice/pending.bin")
                     .header("authorization", format!("Bearer {token}"))
                     .header("origin", "http://localhost:5173")
                     .body(Body::from_stream(stream))
@@ -3079,7 +3149,7 @@ async fn channel_groups_separate_file_listing_upload_rename_and_cancel_revoked_s
     assert_eq!(
         f.request(
             "GET",
-            "/api/ycall/upload-limits/lobby",
+            "/api/ycall/upload-limits/lobby-voice",
             &f.token,
             Body::empty()
         )

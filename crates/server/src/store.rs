@@ -86,6 +86,121 @@ pub struct Store(Arc<Mutex<Connection>>, Arc<PathBuf>, Arc<Semaphore>);
 // Covers the 20 session command owners plus bounded HTTP/host-operation bursts.
 // This is a capacity policy, not a claim of simultaneous SQLite execution.
 const DATABASE_JOBS: usize = 64;
+const LEGACY_DEFAULT_KEY: &str = "default_channel";
+const DEFAULT_TEXT_KEY: &str = "default_text_channel";
+const DEFAULT_VOICE_KEY: &str = "default_voice_channel";
+const FRESH_TEXT_CHANNEL_ID: &str = "lobby-text";
+const FRESH_TEXT_CHANNEL_NAME: &str = "大厅";
+const FRESH_VOICE_CHANNEL_ID: &str = "lobby-voice";
+const FRESH_VOICE_CHANNEL_NAME: &str = "语音大厅";
+fn config_value(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM config WHERE key=?1", [key], |r| r.get(0))
+        .optional()?)
+}
+fn default_roles(db: &Connection) -> Result<(Option<String>, Option<String>)> {
+    Ok((
+        config_value(db, DEFAULT_TEXT_KEY)?,
+        config_value(db, DEFAULT_VOICE_KEY)?,
+    ))
+}
+fn legacy_default_channel(db: &Connection) -> Result<Option<String>> {
+    let (text, voice) = default_roles(db)?;
+    Ok(voice.or(text))
+}
+fn ensure_legacy_default_channel(db: &Connection) -> Result<String> {
+    legacy_default_channel(db)?.context("默认频道不存在，请恢复有效的通信数据库")
+}
+fn default_role_key(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Text => DEFAULT_TEXT_KEY,
+        ChannelKind::Voice => DEFAULT_VOICE_KEY,
+    }
+}
+fn validate_default_channels(db: &Connection) -> Result<()> {
+    let (text, voice) = default_roles(db)?;
+    if let Some(id) = &text {
+        let kind: Option<String> = db
+            .query_row("SELECT kind FROM channels WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        if kind.as_deref() != Some("text") {
+            bail!("默认文字频道不存在或类型不正确，请恢复有效的通信数据库");
+        }
+    }
+    if let Some(id) = &voice {
+        let kind: Option<String> = db
+            .query_row("SELECT kind FROM channels WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        if kind.as_deref() != Some("voice") {
+            bail!("默认语音频道不存在或类型不正确，请恢复有效的通信数据库");
+        }
+    }
+    if text.is_none() && voice.is_none() {
+        bail!("默认频道不存在，请恢复有效的通信数据库");
+    }
+    Ok(())
+}
+fn recover_legacy_default_and_migrate(tx: &Connection) -> Result<()> {
+    // Keep the historical v1-v18 recovery for malformed/legacy databases that
+    // have no old default row. A normal v18 database already has one, so this
+    // inserts nothing and leaves every existing channel untouched.
+    tx.execute(
+        "INSERT OR IGNORE INTO channels(id,name) SELECT 'lobby','大厅' WHERE NOT EXISTS(SELECT 1 FROM config WHERE key='default_channel')",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO config VALUES('default_channel','lobby')",
+        [],
+    )?;
+    let old: String = tx.query_row(
+        "SELECT value FROM config WHERE key=?1",
+        [LEGACY_DEFAULT_KEY],
+        |r| r.get(0),
+    )?;
+    let kind: Option<String> = tx
+        .query_row("SELECT kind FROM channels WHERE id=?1", [&old], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let key = match kind.as_deref() {
+        Some("text") => DEFAULT_TEXT_KEY,
+        Some("voice") => DEFAULT_VOICE_KEY,
+        _ => bail!("默认频道不存在，请恢复有效的通信数据库"),
+    };
+    tx.execute(
+        "INSERT INTO config(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, old],
+    )?;
+    tx.execute("DELETE FROM config WHERE key=?1", [LEGACY_DEFAULT_KEY])?;
+    Ok(())
+}
+fn seed_fresh_default_channels(tx: &Connection) -> Result<()> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM config WHERE key IN (?1,?2))",
+        params![DEFAULT_TEXT_KEY, DEFAULT_VOICE_KEY],
+        |r| r.get::<_, bool>(0),
+    )? {
+        bail!("新数据库的默认频道配置无效，请恢复有效的通信数据库");
+    }
+    tx.execute(
+        "INSERT INTO channels(id,name,kind,lifetime,position) VALUES(?1,?2,'text','permanent',0)",
+        params![FRESH_TEXT_CHANNEL_ID, FRESH_TEXT_CHANNEL_NAME],
+    )?;
+    tx.execute(
+        "INSERT INTO channels(id,name,kind,lifetime,position) VALUES(?1,?2,'voice','permanent',0)",
+        params![FRESH_VOICE_CHANNEL_ID, FRESH_VOICE_CHANNEL_NAME],
+    )?;
+    tx.execute(
+        "INSERT INTO config(key,value) VALUES(?1,?2),(?3,?4)",
+        params![
+            DEFAULT_TEXT_KEY,
+            FRESH_TEXT_CHANNEL_ID,
+            DEFAULT_VOICE_KEY,
+            FRESH_VOICE_CHANNEL_ID
+        ],
+    )?;
+    Ok(())
+}
 #[derive(Clone)]
 pub struct Identity {
     pub uid: String,
@@ -193,9 +308,10 @@ impl Store {
             bail!("该数据库不属于 Ycall；旧账户/TS 数据库须原样保留，请使用单独路径");
         }
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 18 {
+        if version > 19 {
             bail!("Ycall 数据库版本较新，不能降级打开");
         }
+        let fresh = version == 0;
         tx.execute_batch("PRAGMA application_id=1497579852; CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS identities(uid TEXT PRIMARY KEY,public_key TEXT NOT NULL,admin INTEGER NOT NULL DEFAULT 0,speak INTEGER NOT NULL DEFAULT 1,text INTEGER NOT NULL DEFAULT 0,banned INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,actor TEXT NOT NULL,action TEXT NOT NULL,target TEXT NOT NULL); PRAGMA user_version=2;")?;
         if version < 3 {
             tx.execute_batch("ALTER TABLE identities ADD COLUMN upload INTEGER NOT NULL DEFAULT 0;
@@ -278,22 +394,17 @@ impl Store {
         if version < 18 {
             crate::hardening::migrate(&tx)?;
         }
-        tx.pragma_update(None, "user_version", 18)?;
+        if fresh {
+            seed_fresh_default_channels(&tx)?;
+        } else if version < 19 {
+            recover_legacy_default_and_migrate(&tx)?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO config VALUES('server_id',?1)",
             [uuid::Uuid::new_v4().to_string()],
         )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO channels(id,name) SELECT 'lobby','大厅' WHERE NOT EXISTS(SELECT 1 FROM config WHERE key='default_channel')",
-            [],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO config VALUES('default_channel','lobby')",
-            [],
-        )?;
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM channels WHERE id=(SELECT value FROM config WHERE key='default_channel'))", [], |r|r.get::<_,bool>(0))? {
-            bail!("默认频道不存在，请恢复有效的通信数据库");
-        }
+        validate_default_channels(&tx)?;
+        tx.pragma_update(None, "user_version", 19)?;
         tx.commit()?;
         Ok(Self(
             Arc::new(Mutex::new(conn)),
@@ -530,7 +641,7 @@ impl Store {
     pub async fn channels(&self) -> Result<Vec<Channel>> {
         self.call(|c| {
             Ok(c.prepare(
-                "SELECT id,name,password_hash IS NOT NULL,kind,lifetime,id=(SELECT value FROM config WHERE key='default_channel'),description,audio_bitrate FROM channels ORDER BY position,rowid",
+                "SELECT id,name,password_hash IS NOT NULL,kind,lifetime,id=COALESCE((SELECT value FROM config WHERE key='default_voice_channel'),(SELECT value FROM config WHERE key='default_text_channel'),''),description,audio_bitrate,id=COALESCE((SELECT value FROM config WHERE key='default_text_channel'),''),id=COALESCE((SELECT value FROM config WHERE key='default_voice_channel'),'') FROM channels ORDER BY position,rowid",
             )?
             .query_map([], |r| {
                 Ok(Channel {
@@ -540,6 +651,8 @@ impl Store {
                     name: r.get(1)?,
                     password_required: r.get(2)?,
                     is_default: r.get(5)?,
+                    is_default_text: r.get(8)?,
+                    is_default_voice: r.get(9)?,
                     kind: match r.get::<_, String>(3)?.as_str() {
                         "text" => ChannelKind::Text,
                         "voice" => ChannelKind::Voice,
@@ -556,15 +669,17 @@ impl Store {
         })
         .await
     }
+    /// Legacy single-default target used by the existing current-channel
+    /// runtime until channel-model v2 is enabled. It prefers the default voice
+    /// channel and falls back to the default text channel.
     pub async fn default_channel(&self) -> Result<String> {
-        self.call(|c| {
-            Ok(c.query_row(
-                "SELECT value FROM config WHERE key='default_channel'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
+        self.call(|c| ensure_legacy_default_channel(c)).await
+    }
+    pub async fn default_text_channel(&self) -> Result<Option<String>> {
+        self.call(|c| config_value(c, DEFAULT_TEXT_KEY)).await
+    }
+    pub async fn default_voice_channel(&self) -> Result<Option<String>> {
+        self.call(|c| config_value(c, DEFAULT_VOICE_KEY)).await
     }
     pub(crate) async fn channel_password_hash(&self, id: String) -> Result<Option<String>> {
         self.call(move |c| {
@@ -713,11 +828,15 @@ impl Store {
                 .id
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let default: String = tx.query_row(
-                "SELECT value FROM config WHERE key='default_channel'",
-                [],
-                |r| r.get(0),
-            )?;
+            let (default_text, default_voice) = default_roles(&tx)?;
+            let role_key = default_role_key(update.kind);
+            let role_default = if update.kind == ChannelKind::Text {
+                &default_text
+            } else {
+                &default_voice
+            };
+            let is_any_default =
+                default_text.as_deref() == Some(&id) || default_voice.as_deref() == Some(&id);
             if update.id.is_some() {
                 let (old_name,old_description,old_lifetime):(String,String,String)=tx.query_row("SELECT name,description,lifetime FROM channels WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context(Rejected("频道不存在"))?;
                 if let Some(rate) = update.audio_bitrate {
@@ -729,8 +848,8 @@ impl Store {
                 if update.lifetime.as_str()!=old_lifetime {permissions::require(&tx,&actor,if update.lifetime==ChannelLifetime::Temporary {MakeTemporary}else{MakePermanent},Some(&id))?;}
                 if hash.is_some() {permissions::require(&tx,&actor,EditPassword,Some(&id))?;}
             } else {permissions::require(&tx,&actor,if update.lifetime==ChannelLifetime::Temporary {CreateTemporary}else{CreatePermanent},None)?;}
-            if update.make_default && id!=default {admin(&tx,&actor)?;}
-            if (id == default || update.make_default)
+            if update.make_default && role_default.as_deref() != Some(&id) {admin(&tx,&actor)?;}
+            if (is_any_default || update.make_default)
                 && update.lifetime != ChannelLifetime::Permanent
             {
                 bail!(Rejected("默认频道必须永久保留"));
@@ -779,8 +898,8 @@ impl Store {
             }
             if update.make_default {
                 tx.execute(
-                    "UPDATE config SET value=?1 WHERE key='default_channel'",
-                    [&id],
+                    "INSERT INTO config(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![role_key, &id],
                 )?;
             }
             if update.id.is_some() {
@@ -822,7 +941,7 @@ impl Store {
     ) -> Result<CleanedChannels> {
         self.call(move |c| {
             let tx = c.transaction()?;
-            let ids = tx.prepare("SELECT id FROM channels WHERE id!=(SELECT value FROM config WHERE key='default_channel') AND lifetime='temporary' AND (?1 IS NULL OR id=?1) AND NOT EXISTS(SELECT 1 FROM files WHERE channel=channels.id) AND NOT EXISTS(SELECT 1 FROM attachments WHERE channel=channels.id AND legacy=1)")?.query_map(params![channel],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = tx.prepare("SELECT id FROM channels WHERE NOT EXISTS(SELECT 1 FROM config WHERE key IN ('default_text_channel','default_voice_channel') AND value=channels.id) AND lifetime='temporary' AND (?1 IS NULL OR id=?1) AND NOT EXISTS(SELECT 1 FROM files WHERE channel=channels.id) AND NOT EXISTS(SELECT 1 FROM attachments WHERE channel=channels.id AND legacy=1)")?.query_map(params![channel],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut attachments = Vec::new();
             for id in &ids {
                 let pending = tx
@@ -852,13 +971,8 @@ impl Store {
             for uid in occupants {
                 permissions::protect(&tx, &actor, &uid)?;
             }
-            if id
-                == tx.query_row(
-                    "SELECT value FROM config WHERE key='default_channel'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )?
-            {
+            let (default_text, default_voice) = default_roles(&tx)?;
+            if default_text.as_deref() == Some(&id) || default_voice.as_deref() == Some(&id) {
                 bail!(Rejected("不能删除默认频道"));
             }
             if !tx.query_row(
@@ -1093,5 +1207,414 @@ mod tests {
         .await
         .unwrap();
         store.call(|_| Ok(())).await.unwrap();
+    }
+
+    fn channel_update(
+        id: Option<&str>,
+        name: &str,
+        kind: ChannelKind,
+        lifetime: ChannelLifetime,
+        make_default: bool,
+    ) -> ChannelUpdate {
+        ChannelUpdate {
+            audio_bitrate: None,
+            description: None,
+            id: id.map(str::to_owned),
+            name: name.to_owned(),
+            kind,
+            lifetime,
+            after: None,
+            password: crate::protocol::ChannelPasswordChange::Keep,
+            make_default,
+        }
+    }
+
+    #[tokio::test]
+    async fn default_roles_are_protected_renameable_and_switch_by_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("defaults.sqlite3")).unwrap();
+        assert_eq!(
+            store.default_text_channel().await.unwrap().as_deref(),
+            Some("lobby-text")
+        );
+        assert_eq!(
+            store.default_voice_channel().await.unwrap().as_deref(),
+            Some("lobby-voice")
+        );
+        assert_eq!(store.default_channel().await.unwrap(), "lobby-voice");
+
+        for id in ["lobby-text", "lobby-voice"] {
+            let error = store
+                .delete_channel(AdminActor::Local, id.into(), Vec::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "不能删除默认频道");
+        }
+
+        // Both roles keep their defaults across rename.
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    Some("lobby-text"),
+                    "文字大厅",
+                    ChannelKind::Text,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    Some("lobby-voice"),
+                    "语音大厅",
+                    ChannelKind::Voice,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.default_text_channel().await.unwrap().as_deref(),
+            Some("lobby-text")
+        );
+        assert_eq!(
+            store.default_voice_channel().await.unwrap().as_deref(),
+            Some("lobby-voice")
+        );
+        let renamed = store.channels().await.unwrap();
+        assert_eq!(
+            renamed
+                .iter()
+                .find(|channel| channel.id == "lobby-text")
+                .unwrap()
+                .name,
+            "文字大厅"
+        );
+        assert_eq!(
+            renamed
+                .iter()
+                .find(|channel| channel.id == "lobby-voice")
+                .unwrap()
+                .name,
+            "语音大厅"
+        );
+        assert!(
+            renamed
+                .iter()
+                .find(|channel| channel.id == "lobby-text")
+                .unwrap()
+                .is_default_text
+        );
+        assert!(
+            renamed
+                .iter()
+                .find(|channel| channel.id == "lobby-voice")
+                .unwrap()
+                .is_default_voice
+        );
+
+        // A default channel can never become temporary.
+        let error = store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    Some("lobby-text"),
+                    "文字大厅",
+                    ChannelKind::Text,
+                    ChannelLifetime::Temporary,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "默认频道必须永久保留");
+
+        // Create one new channel per role, then try a temporary new default.
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    None,
+                    "公告",
+                    ChannelKind::Text,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    None,
+                    "语音二",
+                    ChannelKind::Voice,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        let error = store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    None,
+                    "临时默认",
+                    ChannelKind::Text,
+                    ChannelLifetime::Temporary,
+                    true,
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "默认频道必须永久保留");
+        let channels = store.channels().await.unwrap();
+        let announcement = channels
+            .iter()
+            .find(|channel| channel.name == "公告")
+            .unwrap()
+            .id
+            .clone();
+        let second_voice = channels
+            .iter()
+            .find(|channel| channel.name == "语音二")
+            .unwrap()
+            .id
+            .clone();
+        assert!(!channels.iter().any(|channel| channel.name == "临时默认"));
+
+        // make_default is scoped by channel kind: the text default changes
+        // without changing the voice default or the legacy admission target.
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    Some(&announcement),
+                    "公告",
+                    ChannelKind::Text,
+                    ChannelLifetime::Permanent,
+                    true,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.default_text_channel().await.unwrap().as_deref(),
+            Some(announcement.as_str())
+        );
+        assert_eq!(
+            store.default_voice_channel().await.unwrap().as_deref(),
+            Some("lobby-voice")
+        );
+        assert_eq!(store.default_channel().await.unwrap(), "lobby-voice");
+
+        // Switching the voice default moves the legacy target with it.
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    Some(&second_voice),
+                    "语音二",
+                    ChannelKind::Voice,
+                    ChannelLifetime::Permanent,
+                    true,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.default_voice_channel().await.unwrap().as_deref(),
+            Some(second_voice.as_str())
+        );
+        assert_eq!(store.default_channel().await.unwrap(), second_voice);
+        let channels = store.channels().await.unwrap();
+        let announcement_row = channels
+            .iter()
+            .find(|channel| channel.id == announcement)
+            .unwrap();
+        let second_voice_row = channels
+            .iter()
+            .find(|channel| channel.id == second_voice)
+            .unwrap();
+        assert!(announcement_row.is_default_text && !announcement_row.is_default);
+        assert!(second_voice_row.is_default_voice && second_voice_row.is_default);
+        assert_eq!(
+            channels.iter().filter(|channel| channel.is_default).count(),
+            1
+        );
+        assert_eq!(
+            channels
+                .iter()
+                .filter(|channel| channel.is_default_text)
+                .count(),
+            1
+        );
+        assert_eq!(
+            channels
+                .iter()
+                .filter(|channel| channel.is_default_voice)
+                .count(),
+            1
+        );
+        assert!(
+            !channels
+                .iter()
+                .find(|channel| channel.id == "lobby-text")
+                .unwrap()
+                .is_default_text
+        );
+        assert!(
+            !channels
+                .iter()
+                .find(|channel| channel.id == "lobby-voice")
+                .unwrap()
+                .is_default_voice
+        );
+
+        // Former defaults become ordinary channels once replaced.
+        store
+            .delete_channel(AdminActor::Local, "lobby-text".into(), Vec::new())
+            .await
+            .unwrap();
+        store
+            .delete_channel(AdminActor::Local, "lobby-voice".into(), Vec::new())
+            .await
+            .unwrap();
+        for id in [&announcement, &second_voice] {
+            let error = store
+                .delete_channel(AdminActor::Local, id.clone(), Vec::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "不能删除默认频道");
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_cap_stays_32_for_both_creation_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cap.sqlite3")).unwrap();
+        assert_eq!(store.channels().await.unwrap().len(), 2);
+        for index in 0..29 {
+            store
+                .channel(
+                    AdminActor::Local,
+                    None,
+                    format!("legacy-{index}"),
+                    Some(ChannelKind::Voice),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.channels().await.unwrap().len(), 31);
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    None,
+                    "configured-at-cap",
+                    ChannelKind::Text,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.channels().await.unwrap().len(), 32);
+
+        let legacy_error = store
+            .channel(
+                AdminActor::Local,
+                None,
+                "overflow-legacy".into(),
+                Some(ChannelKind::Voice),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(legacy_error.to_string(), "最多 32 个频道");
+        let configured_error = store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    None,
+                    "overflow-configured",
+                    ChannelKind::Voice,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(configured_error.to_string(), "最多 32 个频道");
+        assert_eq!(store.channels().await.unwrap().len(), 32);
+
+        let configured_id = store
+            .channels()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|channel| channel.name == "configured-at-cap")
+            .unwrap()
+            .id;
+        store
+            .delete_channel(AdminActor::Local, configured_id, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(store.channels().await.unwrap().len(), 31);
+        store
+            .channel(
+                AdminActor::Local,
+                None,
+                "after-legacy".into(),
+                Some(ChannelKind::Voice),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.channels().await.unwrap().len(), 32);
+
+        let legacy_id = store
+            .channels()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|channel| channel.name == "legacy-28")
+            .unwrap()
+            .id;
+        store
+            .delete_channel(AdminActor::Local, legacy_id, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(store.channels().await.unwrap().len(), 31);
+        store
+            .configure_channel(
+                AdminActor::Local,
+                channel_update(
+                    None,
+                    "after-configured",
+                    ChannelKind::Voice,
+                    ChannelLifetime::Permanent,
+                    false,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.channels().await.unwrap().len(), 32);
     }
 }

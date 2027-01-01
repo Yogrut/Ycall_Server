@@ -1,5 +1,7 @@
 mod common;
+mod legacy_fixture;
 use common::TestPermissions;
+use legacy_fixture::{install_legacy_lobby, reset_to_legacy_lobby};
 use ycall_server::store::Store;
 
 #[tokio::test]
@@ -40,6 +42,7 @@ async fn v6_migration_preserves_identity_and_existing_rights_without_granting_fi
         .set_group_rights(AdminActor::Local, users[1].uid.clone(), rights.clone())
         .await
         .unwrap();
+    reset_to_legacy_lobby(&path);
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("ALTER TABLE identities DROP COLUMN delete_files; ALTER TABLE channels DROP COLUMN audio_bitrate; PRAGMA user_version=6;")
@@ -114,7 +117,7 @@ async fn local_recovery_restores_original_uid_revokes_codes_and_preserves_old_re
         .unwrap()
         .uid;
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("INSERT INTO config VALUES('admin_password','test-only-legacy-hash'); INSERT INTO config VALUES('admin_username','legacy-operator'); INSERT INTO files(id,channel,name,size,ready) VALUES('retained','lobby','retained.bin',7,1);").unwrap();
+    db.execute_batch("INSERT INTO config VALUES('admin_password','test-only-legacy-hash'); INSERT INTO config VALUES('admin_username','legacy-operator'); INSERT INTO files(id,channel,name,size,ready) VALUES('retained','lobby-voice','retained.bin',7,1);").unwrap();
     let code = store.bootstrap_privilege_code().await.unwrap().unwrap();
     store.revoke_privilege_code().await.unwrap();
     assert!(!store.privilege_available().await.unwrap());
@@ -138,7 +141,7 @@ async fn local_recovery_restores_original_uid_revokes_codes_and_preserves_old_re
         .access(restored.uid)
         .await
         .unwrap()
-        .permissions("lobby");
+        .permissions("lobby-voice");
     assert!(effective.speak && effective.text && effective.upload && effective.download);
     assert!(store.bootstrap_privilege_code().await.unwrap().is_none());
     assert_eq!(
@@ -160,6 +163,7 @@ async fn v1_database_upgrades_without_resetting_retired_credentials() {
     let id = store.server_id().await.unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
+    install_legacy_lobby(&db);
     db.execute_batch("INSERT INTO config VALUES('admin_password','test-only-old-hash'); ALTER TABLE channels DROP COLUMN kind; ALTER TABLE channels DROP COLUMN password_hash; ALTER TABLE identities DROP COLUMN upload; ALTER TABLE identities DROP COLUMN download; DROP TABLE files; ALTER TABLE channels DROP COLUMN audio_bitrate; PRAGMA user_version=1;").unwrap();
     drop(db);
     let store = Store::open(&path).unwrap();
@@ -172,6 +176,7 @@ async fn v3_channel_migration_keeps_identity_channels_and_file_index() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v3.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
 
     let server = store.server_id().await.unwrap();
     let hash = legacy_secret(&path);
@@ -208,7 +213,7 @@ async fn v3_channel_migration_keeps_identity_channels_and_file_index() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        18
+        19
     );
 }
 
@@ -218,6 +223,7 @@ async fn v5_attachment_migration_preserves_existing_files_and_server_identity() 
     let path = dir.path().join("legacy-v5.sqlite3");
     let original = Store::open(&path).unwrap();
     let server = original.server_id().await.unwrap();
+    reset_to_legacy_lobby(&path);
     drop(original);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("INSERT INTO files(id,channel,name,size,ready) VALUES('legacy','lobby','uploaded.png',9,1); DROP TABLE attachments; ALTER TABLE channels DROP COLUMN audio_bitrate; PRAGMA user_version=5;").unwrap();
@@ -245,6 +251,7 @@ async fn v4_channel_kind_migration_preserves_existing_data() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v4.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
 
     let server = store.server_id().await.unwrap();
     let admin = legacy_secret(&path);
@@ -443,6 +450,7 @@ async fn v7_channels_migrate_in_order_as_permanent_without_changing_identity_or_
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v7.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
     let server = store.server_id().await.unwrap();
     let key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
     let public = STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes());
@@ -492,6 +500,7 @@ async fn v8_migration_adds_the_default_without_resetting_existing_data() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v8.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
     let marker = store.server_id().await.unwrap();
     store
         .channel(AdminActor::Local, None, "retained".into(), None)
@@ -532,6 +541,7 @@ async fn v9_directory_migration_preserves_file_objects_identity_and_backup() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v9.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
     let server = store.server_id().await.unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -602,6 +612,7 @@ async fn v10_dates_upgrade_preserves_files_and_leaves_unknown_dates_null() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v10.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
     let server = store.server_id().await.unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -623,7 +634,7 @@ async fn v10_dates_upgrade_preserves_files_and_leaves_unknown_dates_null() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        18
+        19
     );
 }
 
@@ -635,6 +646,7 @@ async fn v11_permission_migration_preserves_identifiers_grants_objects_and_admin
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v11.sqlite3");
     let store = Store::open(&path).unwrap();
+    reset_to_legacy_lobby(&path);
     let server = store.server_id().await.unwrap();
     use base64::{engine::general_purpose::STANDARD, Engine};
     let public_key = || {

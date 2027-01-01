@@ -1081,6 +1081,19 @@ mod tests {
         a: String,
         b: String,
     }
+    async fn install_legacy_lobby(store: &Store) {
+        store
+            .call(|db| {
+                db.execute_batch(
+                    "INSERT OR IGNORE INTO channels(id,name,kind,lifetime,position) VALUES('lobby','大厅','voice','permanent',99);
+                     INSERT OR REPLACE INTO config(key,value) VALUES('default_channel','lobby');
+                     DELETE FROM config WHERE key IN ('default_text_channel','default_voice_channel');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
     async fn identity(store: &Store) -> String {
         let key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
         store
@@ -1209,7 +1222,7 @@ mod tests {
             .unwrap();
         let mut edit = update("audio-a");
         edit.id = Some(a.clone());
-        edit.after = Some("lobby".into());
+        edit.after = Some("lobby-voice".into());
         edit.audio_bitrate = Some(32000);
         f.store
             .configure_channel(AdminActor::Identity(f.a.clone()), edit, None)
@@ -1444,8 +1457,8 @@ mod tests {
             .await
             .unwrap();
         let access = f.store.access(f.a.clone()).await.unwrap();
-        assert!(access.can(Text, Some("lobby")) && access.can(Upload, Some("lobby")));
-        assert!(!access.can(Download, Some("lobby")));
+        assert!(access.can(Text, Some("lobby-voice")) && access.can(Upload, Some("lobby-voice")));
+        assert!(!access.can(Download, Some("lobby-voice")));
         assert!(!access.sources.iter().any(|s| s.id == SERVER_GUEST));
         // Existing mixed rows get the same effective grants without resetting data.
         let uid = f.a.clone();
@@ -1471,7 +1484,7 @@ mod tests {
             .access(f.a.clone())
             .await
             .unwrap()
-            .can(Download, Some("lobby")));
+            .can(Download, Some("lobby-voice")));
         let channel = f.channel("scoped").await;
         let moderator = f
             .group("moderator", GroupKind::Channel, vec![EditName], vec![])
@@ -1487,7 +1500,9 @@ mod tests {
             .unwrap();
         let access = f.store.access(f.a.clone()).await.unwrap();
         assert!(access.can(EditName, Some(&channel)) && !access.can(Speak, Some(&channel)));
-        assert!(!access.can(EditName, Some("lobby")) && access.can(Speak, Some("lobby")));
+        assert!(
+            !access.can(EditName, Some("lobby-voice")) && access.can(Speak, Some("lobby-voice"))
+        );
         f.store
             .assign_channel_group(f.administrator(), f.a.clone(), channel.clone(), None)
             .await
@@ -1503,9 +1518,13 @@ mod tests {
             .await
             .unwrap();
         let fallback = f.store.access(f.a.clone()).await.unwrap();
-        assert!(fallback.can(ViewChannel, Some("lobby")) && fallback.can(Speak, Some("lobby")));
         assert!(
-            !fallback.can(Download, Some("lobby")) && !fallback.can(Text, Some("lobby")),
+            fallback.can(ViewChannel, Some("lobby-voice"))
+                && fallback.can(Speak, Some("lobby-voice"))
+        );
+        assert!(
+            !fallback.can(Download, Some("lobby-voice"))
+                && !fallback.can(Text, Some("lobby-voice")),
             "the v18 guest fallback is the voice/read baseline only"
         );
         f.store
@@ -1665,7 +1684,7 @@ mod tests {
         assert!(guest.builtin && !guest.protected);
         assert_eq!(guest.capabilities, vec![Speak]);
         let member = store
-            .group_member(AdminActor::Local, uid.clone(), Some("lobby".into()))
+            .group_member(AdminActor::Local, uid.clone(), Some("lobby-voice".into()))
             .await
             .unwrap();
         assert_eq!(member.server_groups, vec![SERVER_GUEST]);
@@ -1673,7 +1692,7 @@ mod tests {
         let access = store.access(uid.clone()).await.unwrap();
         for cap in ALL {
             let expected = BASIC.contains(cap) || matches!(cap, Speak);
-            assert_eq!(access.can(*cap, Some("lobby")), expected, "{cap:?}");
+            assert_eq!(access.can(*cap, Some("lobby-voice")), expected, "{cap:?}");
         }
         assert!(!access.admin);
         assert_eq!(access.channels[0].local, vec![Speak]);
@@ -1746,6 +1765,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("v12.db");
         let store = Store::open(&path).unwrap();
+        install_legacy_lobby(&store).await;
         let uid = identity(&store).await;
         store
             .channel(
@@ -1846,7 +1866,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            18
+            19
         );
     }
     #[tokio::test]
@@ -1886,6 +1906,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("v15-permissions.db");
         let store = Store::open(&path).unwrap();
+        install_legacy_lobby(&store).await;
         let key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
         let admin = store
             .init_admin(STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes()))
@@ -2233,7 +2254,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            18
+            19
         );
         assert_eq!(raw_groups(&db), after_raw);
         drop(db);
@@ -2463,7 +2484,7 @@ mod tests {
             .is_err());
         assert!(f
             .store
-            .check_remove_member(actor.clone(), f.admin.clone(), &a, "lobby")
+            .check_remove_member(actor.clone(), f.admin.clone(), &a, "lobby-voice")
             .await
             .is_err());
         f.store
@@ -2539,11 +2560,11 @@ mod tests {
             .await
             .unwrap();
         f.store
-            .assign_channel_group(f.administrator(), f.a.clone(), "lobby".into(), None)
+            .assign_channel_group(f.administrator(), f.a.clone(), "lobby-voice".into(), None)
             .await
             .unwrap();
         let access = f.store.access(f.a.clone()).await.unwrap();
-        assert!(ALL.iter().all(|cap| access.can(*cap, Some("lobby"))));
+        assert!(ALL.iter().all(|cap| access.can(*cap, Some("lobby-voice"))));
         f.store
             .appoint_admin(f.administrator(), f.a.clone(), false)
             .await
@@ -2573,7 +2594,7 @@ mod tests {
             .access(f.a.clone())
             .await
             .unwrap()
-            .can(Speak, Some("lobby")));
+            .can(Speak, Some("lobby-voice")));
         let d = f
             .store
             .permission_config(f.administrator())
@@ -2691,7 +2712,12 @@ mod tests {
             .assign_server_groups(f.administrator(), f.a.clone(), vec![text])
             .await
             .unwrap();
-        assert!(f.store.access(f.a).await.unwrap().can(Text, Some("lobby")));
+        assert!(f
+            .store
+            .access(f.a)
+            .await
+            .unwrap()
+            .can(Text, Some("lobby-voice")));
     }
     #[tokio::test]
     async fn renaming_changes_only_the_label_and_preserves_members_and_capabilities() {
@@ -2708,7 +2734,7 @@ mod tests {
             .assign_channel_group(
                 f.administrator(),
                 f.a.clone(),
-                "lobby".into(),
+                "lobby-voice".into(),
                 Some(id.clone()),
             )
             .await
@@ -2733,7 +2759,9 @@ mod tests {
             .unwrap();
         let admin_access = f.store.access(f.admin.clone()).await.unwrap();
         assert!(admin_access.admin);
-        assert!(ALL.iter().all(|cap| admin_access.can(*cap, Some("lobby"))));
+        assert!(ALL
+            .iter()
+            .all(|cap| admin_access.can(*cap, Some("lobby-voice"))));
         assert!(admin_access
             .sources
             .iter()
@@ -2774,11 +2802,11 @@ mod tests {
         let channel = access
             .channels
             .iter()
-            .find(|c| c.channel == "lobby")
+            .find(|c| c.channel == "lobby-voice")
             .unwrap();
         assert_eq!(channel.group, id);
         assert_eq!(channel.group_name, "新频道组");
-        assert!(access.can(EditName, Some("lobby")));
+        assert!(access.can(EditName, Some("lobby-voice")));
         assert!(!access.admin);
     }
     #[tokio::test]

@@ -151,7 +151,7 @@ async fn group_assignment_and_revocation_push_live_access_without_reconnecting()
             let mutation = if server == 0 {
                 ManagementCommand::ChannelGroup {
                     uid: uid.clone(),
-                    channel: "lobby".into(),
+                    channel: "lobby-voice".into(),
                     group: enabled.then(|| id.clone()),
                 }
             } else {
@@ -182,7 +182,7 @@ async fn group_assignment_and_revocation_push_live_access_without_reconnecting()
                 snapshot
                     .access
                     .unwrap()
-                    .can(Capability::Text, Some("lobby")),
+                    .can(Capability::Text, Some("lobby-voice")),
                 enabled
             );
         }
@@ -639,7 +639,7 @@ async fn hardening_logs_never_expose_message_text_filenames_tokens_or_full_addre
         .trim_end_matches("/api/ycall/ws")
         .replacen("ws://", "http://", 1);
     let uploaded = reqwest::Client::new()
-        .put(format!("{origin}/api/ycall/files/lobby/{filename}"))
+        .put(format!("{origin}/api/ycall/files/lobby-voice/{filename}"))
         .header("authorization", format!("Bearer {session}"))
         .body(file_body.clone())
         .send()
@@ -779,7 +779,7 @@ async fn saved_permissions_and_settings_push_to_other_clients_with_current_autho
         .assign_channel_group(
             AdminActor::Local,
             uid.clone(),
-            "lobby".into(),
+            "lobby-voice".into(),
             Some(speech.clone()),
         )
         .await
@@ -1396,7 +1396,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
 
     for command in [
         json!({"type":"channel","id":null,"name":" "}),
-        json!({"type":"delete_channel","id":"lobby"}),
+        json!({"type":"delete_channel","id":"lobby-voice"}),
         json!({"type":"delete_channel","id":"missing"}),
         json!({"type":"server_groups","uid":"missing","groups":[]}),
         json!({"type":"unban","uid":"missing"}),
@@ -1419,13 +1419,13 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
         let body = response.json::<serde_json::Value>().await.unwrap();
         assert_eq!(body["message"], "服务端管理操作失败，请查看服务端日志");
     }
-    assert_eq!(store.channels().await.unwrap().len(), 1);
+    assert_eq!(store.channels().await.unwrap().len(), 2);
     assert_eq!(
         store
             .access(uid.clone())
             .await
             .unwrap()
-            .permissions("lobby"),
+            .permissions("lobby-voice"),
         Permissions {
             speak: true,
             ..Permissions::default()
@@ -1437,7 +1437,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
         .json::<serde_json::Value>()
         .await
         .unwrap();
-    assert_eq!(state["snapshot"]["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(state["snapshot"]["channels"].as_array().unwrap().len(), 2);
     assert_eq!(
         state["snapshot"]["members"]
             .as_array()
@@ -1489,7 +1489,7 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
             )
             .await
     );
-    assert_eq!(store.channels().await.unwrap().len(), 2);
+    assert_eq!(store.channels().await.unwrap().len(), 3);
     for action in ["server_groups", "channel"] {
         assert_eq!(
             db.query_row(
@@ -1565,7 +1565,7 @@ async fn retired_http_routes_cannot_authorize_even_with_legacy_credentials_or_co
         until(&mut socket, |e| matches!(e, Event::End { .. })).await,
         Event::End { .. }
     ));
-    assert_eq!(store.channels().await.unwrap().len(), 1);
+    assert_eq!(store.channels().await.unwrap().len(), 2);
     assert_eq!(
         db.query_row(
             "SELECT value FROM config WHERE key='admin_password'",
@@ -1686,7 +1686,7 @@ async fn signed_administrators_control_live_clients_and_members_cannot_forge_aut
 
     assert!(
         !admin
-            .command(json!({"type":"delete_channel","id":"lobby"}))
+            .command(json!({"type":"delete_channel","id":"lobby-voice"}))
             .await
     );
     assert!(
@@ -2024,7 +2024,7 @@ async fn identities_admission_permissions_and_channels_survive_restart_without_l
             .access(user.uid.clone())
             .await
             .unwrap()
-            .permissions("lobby"),
+            .permissions("lobby-voice"),
         Permissions {
             speak: true,
             ..Permissions::default()
@@ -2072,12 +2072,11 @@ async fn identities_admission_permissions_and_channels_survive_restart_without_l
         .await
         .unwrap();
     assert_eq!(restored.uid, user.uid);
-    assert!(store
-        .access(restored.uid)
-        .await
-        .unwrap()
-        .can(ycall_server::permissions::Capability::Text, Some("lobby")));
-    assert_eq!(store.channels().await.unwrap().len(), 2);
+    assert!(store.access(restored.uid).await.unwrap().can(
+        ycall_server::permissions::Capability::Text,
+        Some("lobby-voice")
+    ));
+    assert_eq!(store.channels().await.unwrap().len(), 3);
     store
         .ban(
             AdminActor::Identity(admin_uid.clone()),
@@ -2184,7 +2183,7 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
             .iter()
             .find(|m| !m["admin"].as_bool().unwrap())
             .unwrap()["channel"],
-        "lobby"
+        "lobby-voice"
     );
     assert!(!state.to_string().contains("first-secret"));
     assert!(!state.to_string().contains("argon2"));
@@ -2237,7 +2236,7 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
             &mut member,
             Command::Join {
                 request: "leave".into(),
-                channel: "lobby".into(),
+                channel: "lobby-voice".into(),
                 password: String::new()
             }
         )
@@ -2285,7 +2284,9 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
     );
     assert!(
         admin
-            .command(json!({"type":"channel_password","id":"lobby","password":"lobby-secret"}))
+            .command(
+                json!({"type":"channel_password","id":"lobby-voice","password":"lobby-secret"})
+            )
             .await
     );
     let audience = url
@@ -2311,7 +2312,7 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
             .await
             .unwrap()
             .iter()
-            .find(|c| c.id == "lobby")
+            .find(|c| c.id == "lobby-voice")
             .unwrap()
             .password_required
     );
@@ -2319,7 +2320,7 @@ async fn channel_passwords_gate_membership_preserve_existing_members_and_cover_d
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
 }
 
 #[tokio::test]
@@ -2468,7 +2469,7 @@ async fn text_channels_reject_voice_and_type_changes_even_when_empty() {
             &mut member,
             Command::Join {
                 request: "back".into(),
-                channel: "lobby".into(),
+                channel: "lobby-voice".into(),
                 password: String::new()
             }
         )
@@ -2485,7 +2486,7 @@ async fn text_channels_reject_voice_and_type_changes_even_when_empty() {
             &mut member,
             Command::Join {
                 request: "new-voice".into(),
-                channel: "lobby".into(),
+                channel: "lobby-voice".into(),
                 password: String::new()
             }
         )
@@ -2931,7 +2932,7 @@ async fn server_settings_are_authorized_atomic_persistent_and_independent_of_pan
         .access(identity::key(&other_public).unwrap().0)
         .await
         .unwrap()
-        .permissions("lobby");
+        .permissions("lobby-voice");
     let original = settings_reply(&mut owner).await;
     assert_eq!(original.config, ServerConfig::default());
     assert!(
@@ -2999,7 +3000,7 @@ async fn server_settings_are_authorized_atomic_persistent_and_independent_of_pan
             .access(uid.clone())
             .await
             .unwrap()
-            .permissions("lobby")
+            .permissions("lobby-voice")
             .speak
     );
     assert_eq!(retired_credentials(&path), panel);
@@ -3127,7 +3128,7 @@ async fn server_settings_are_authorized_atomic_persistent_and_independent_of_pan
             .access(identity::key(&other_public).unwrap().0)
             .await
             .unwrap()
-            .permissions("lobby"),
+            .permissions("lobby-voice"),
         original_other
     );
     owner.close(None).await.unwrap();
@@ -3433,11 +3434,53 @@ async fn banned_identity_pages_are_bounded_authorized_and_unban_uses_the_signed_
             .command(serde_json::json!({"type":"channel","id":null,"name":"must not create"}))
             .await
     );
-    assert_eq!(store.channels().await.unwrap().len(), 1);
+    assert_eq!(store.channels().await.unwrap().len(), 2);
     member.close(None).await.unwrap();
     app.drain().await.unwrap();
     task.await.unwrap();
 }
+#[tokio::test]
+async fn default_text_only_database_still_admits_into_the_legacy_text_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("default-text.sqlite3");
+    let store = Store::open(&path).unwrap();
+    drop(store);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("DELETE FROM config WHERE key='default_voice_channel'", [])
+            .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.default_text_channel().await.unwrap().as_deref(),
+        Some("lobby-text")
+    );
+    assert_eq!(store.default_voice_channel().await.unwrap(), None);
+    assert_eq!(store.default_channel().await.unwrap(), "lobby-text");
+    let channels = store.channels().await.unwrap();
+    assert!(channels.iter().any(|channel| channel.id == "lobby-text"
+        && channel.is_default
+        && channel.is_default_text));
+    let (app, url, task) = start(store).await;
+    let (private, public) = key();
+    let (mut member, event) = login(&url, &private, &public, "").await;
+    let Event::Welcome { uid, snapshot, .. } = event else {
+        panic!("legacy text default admission failed")
+    };
+    assert_eq!(
+        snapshot
+            .members
+            .iter()
+            .find(|member| member.uid == uid)
+            .unwrap()
+            .channel,
+        "lobby-text"
+    );
+    member.close(None).await.unwrap();
+    app.drain().await.unwrap();
+    task.await.unwrap();
+}
+
 async fn ban_page(socket: &mut Socket, after: &str) -> (Vec<String>, Option<String>) {
     let request = uuid::Uuid::new_v4().to_string();
     socket
@@ -3491,7 +3534,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
                 None,
                 "ephemeral",
                 "temporary",
-                Some("lobby"),
+                Some("lobby-voice"),
                 json!({"mode":"set","value":"test-channel-pass"})
             ))
             .await
@@ -3511,7 +3554,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
                 None,
                 "second",
                 "permanent",
-                Some("lobby"),
+                Some("lobby-voice"),
                 json!({"mode":"keep"})
             ))
             .await
@@ -3549,7 +3592,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
             .iter()
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["retained", "大厅", "second", "ephemeral"]
+        vec!["大厅", "retained", "语音大厅", "second", "ephemeral"]
     );
     // Invalid placement and audit failure must roll back every field, including the password.
     assert!(
@@ -3594,7 +3637,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
     assert!(
         !admin
             .command(configure(
-                Some("lobby"),
+                Some("lobby-voice"),
                 "default",
                 "temporary",
                 None,
@@ -3653,7 +3696,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
             &mut member,
             Command::Join {
                 request: "leave-temp".into(),
-                channel: "lobby".into(),
+                channel: "lobby-voice".into(),
                 password: String::new()
             }
         )
@@ -3716,7 +3759,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
                 Some(&retained.id),
                 "renamed",
                 "permanent",
-                Some("lobby"),
+                Some("lobby-voice"),
                 json!({"mode":"set","value":"second-pass"})
             ))
             .await
@@ -3727,7 +3770,7 @@ async fn unified_channel_edit_is_atomic_orders_channels_and_enforces_lifetimes()
                 Some(&retained.id),
                 "renamed",
                 "permanent",
-                Some("lobby"),
+                Some("lobby-voice"),
                 json!({"mode":"clear"})
             ))
             .await
@@ -3864,7 +3907,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
         admin
             .command(config(
                 None,
-                "text",
+                "voice",
                 "permanent",
                 false,
                 json!({"mode":"set","value":"landing-pass"})
@@ -3884,7 +3927,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
         !admin
             .command(config(
                 Some(&landing.id),
-                "text",
+                "voice",
                 "permanent",
                 true,
                 json!({"mode":"clear"})
@@ -3893,7 +3936,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
     );
     db.execute_batch("DROP TRIGGER deny_default_audit;")
         .unwrap();
-    assert_eq!(store.default_channel().await.unwrap(), "lobby");
+    assert_eq!(store.default_channel().await.unwrap(), "lobby-voice");
     assert!(
         store
             .channels()
@@ -3908,19 +3951,19 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
         !admin
             .command(config(
                 Some(&landing.id),
-                "text",
+                "voice",
                 "temporary",
                 true,
                 json!({"mode":"keep"})
             ))
             .await
     );
-    assert_eq!(store.default_channel().await.unwrap(), "lobby");
+    assert_eq!(store.default_channel().await.unwrap(), "lobby-voice");
     assert!(
         admin
             .command(config(
                 Some(&landing.id),
-                "text",
+                "voice",
                 "permanent",
                 true,
                 json!({"mode":"keep"})
@@ -3937,6 +3980,18 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
             .unwrap()
             .is_default
     );
+    let channels = store.channels().await.unwrap();
+    assert!(
+        channels
+            .iter()
+            .find(|c| c.id == landing.id)
+            .unwrap()
+            .is_default_voice
+    );
+    assert_eq!(
+        store.default_text_channel().await.unwrap().as_deref(),
+        Some("lobby-text")
+    );
     assert!(
         !admin
             .command(json!({"type":"delete_channel","id":landing.id}))
@@ -3944,7 +3999,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
     );
     // Already connected clients are not moved. The default password applies to new arrivals.
     let state = admin.request("session", None).await.value;
-    assert_eq!(state["snapshot"]["members"][0]["channel"], "lobby");
+    assert_eq!(state["snapshot"]["members"][0]["channel"], "lobby-voice");
     let (private, public) = key();
     let audience = url
         .trim_end_matches("/api/ycall/ws")
@@ -3968,7 +4023,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
         landing.id
     );
     let denied_command = serde_json::from_value(config(
-        Some("lobby"),
+        Some("lobby-voice"),
         "voice",
         "permanent",
         true,
@@ -3998,7 +4053,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
         admin
             .command(config(
                 Some(&landing.id),
-                "text",
+                "voice",
                 "permanent",
                 false,
                 json!({"mode":"clear"})
@@ -4023,7 +4078,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
     }
     assert!(
         admin
-            .command(json!({"type":"delete_channel","id":"lobby"}))
+            .command(json!({"type":"delete_channel","id":"lobby-voice"}))
             .await
     );
     app.drain().await.unwrap();
@@ -4040,7 +4095,7 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
         .await
         .unwrap()
         .iter()
-        .any(|c| c.id == "lobby"));
+        .any(|c| c.id == "lobby-voice"));
     let (app, url, task) = start(reopened).await;
     let (mut member, event) = login(&url, &private, &public, "").await;
     let Event::Welcome { uid, snapshot, .. } = event else {
@@ -4177,11 +4232,11 @@ async fn channel_kick_is_scoped_preserves_connection_and_checks_default_password
         )
         .await
     );
-    let Event::Snapshot { snapshot } = until(&mut target, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().any(|m| m.uid == uid && m.channel == "lobby"))).await else { unreachable!() };
+    let Event::Snapshot { snapshot } = until(&mut target, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().any(|m| m.uid == uid && m.channel == "lobby-voice"))).await else { unreachable!() };
     assert!(snapshot
         .members
         .iter()
-        .any(|m| m.uid == uid && m.channel == "lobby"));
+        .any(|m| m.uid == uid && m.channel == "lobby-voice"));
     assert!(
         command(
             &mut target,
@@ -4195,7 +4250,7 @@ async fn channel_kick_is_scoped_preserves_connection_and_checks_default_password
     assert!(
         manage(
             &mut admin,
-            json!({"type":"channel_password","id":"lobby","password":"default-pass"})
+            json!({"type":"channel_password","id":"lobby-voice","password":"default-pass"})
         )
         .await
     );
@@ -4399,7 +4454,7 @@ async fn groups_scope_live_revocation_and_protected_admin_survive_hostile_comman
         json!({"type":"kick","uid":admin_uid,"ban":false}),
         json!({"type":"kick","uid":admin_uid,"ban":true}),
         json!({"type":"remove_member","uid":admin_uid,"channel":a}),
-        json!({"type":"priority","uid":admin_uid,"channel":"lobby","enabled":false}),
+        json!({"type":"priority","uid":admin_uid,"channel":"lobby-voice","enabled":false}),
     ] {
         assert!(!manage(&mut user, attack).await.0);
     }
@@ -4585,7 +4640,7 @@ async fn occupied_channel_deletion_returns_members_to_default_with_reason_and_pr
             .0
         );
     }
-    for id in [b.clone(), a.clone(), "lobby".into()] {
+    for id in [b.clone(), a.clone(), "lobby-voice".into()] {
         assert!(
             !command(
                 &mut member,
@@ -4610,7 +4665,7 @@ async fn occupied_channel_deletion_returns_members_to_default_with_reason_and_pr
         .await
         .0
     );
-    assert!(matches!(until(&mut member, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().all(|m| m.channel == "lobby"))).await, Event::Snapshot { .. }));
+    assert!(matches!(until(&mut member, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().all(|m| m.channel == "lobby-voice"))).await, Event::Snapshot { .. }));
     assert!(matches!(until(&mut member, |e| matches!(e, Event::Notice { message } if message == "所在频道已删除，已返回默认频道")).await, Event::Notice { .. }));
     for socket in [&mut admin, &mut member] {
         assert!(
@@ -4911,7 +4966,7 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
         .access(observer_uid)
         .await
         .unwrap()
-        .can(ReadMessages, Some("lobby")));
+        .can(ReadMessages, Some("lobby-voice")));
     let (app, url, task) = start(store.clone()).await;
     let (mut admin, _) = login(&url, &ak, &ap, "").await;
     let (mut channel_user, _) = login(&url, &ck, &cp, "").await;
