@@ -1054,9 +1054,11 @@ fn authorize_attachment_send(hub: &Hub, session: &Session, channel: &str) -> Res
     require_text_view(session, channel)
 }
 /// Validate a v2 channel-scope history target. Stage 3 is strictly Text-only
-/// (old Voice read-only archive is not part of this stage). History is an
-/// explicit read: it requires live ViewChannel+ReadMessages and unlock, but
-/// (like the plan's target matrix) not Subscribe or a current text view.
+/// (old Voice read-only archive is not part of this stage). History has the
+/// same view context as text/attachment: live ViewChannel+Subscribe+
+/// ReadMessages, unlock when protected, and a current `text_view` of the
+/// target. The final recheck after the DB read uses this same function so a
+/// concurrent unview/switch/password change cannot leak a stale page.
 fn authorize_text_history(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
     let access = session.access.read().unwrap().clone();
     let room = visible_text_room(hub, &access, channel)?;
@@ -1066,8 +1068,11 @@ fn authorize_text_history(hub: &Hub, session: &Session, channel: &str) -> Result
     if !access.can(ReadMessages, Some(channel)) {
         bail!(TEXT_READ_PERMISSION_REJECTED);
     }
+    if !access.can(Subscribe, Some(channel)) {
+        bail!(TEXT_VIEW_PERMISSION_REJECTED);
+    }
     require_text_unlocked(session, room, channel)?;
-    Ok(())
+    require_text_view(session, channel)
 }
 /// Shared message-bucket + persistence + audience path for channel-scope text.
 /// Both legacy and v2 callers use the same per-UID bucket (never a per-target
@@ -2859,10 +2864,9 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                     load_history_page(app, &own.uid, scope, db_channel.clone(), before, limit)
                         .await?;
                 // Channel-scope history is emitted only if the session still
-                // has live target permissions and unlock when the DB read
-                // finishes; a concurrent password change or revocation must
-                // not leak a stale page. (History is an on-demand target read
-                // and does not require a current text_view.)
+                // views the target with live permissions and unlock when the
+                // DB read finishes; a concurrent unview, view switch, password
+                // change or revocation must not leak a stale page.
                 if let Some(target) = db_channel.as_deref() {
                     let hub = app.hub.lock().await;
                     if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {

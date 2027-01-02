@@ -3539,22 +3539,18 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
         assert!(!outcome.ok);
         assert_eq!(outcome.message, TEXT_NOT_VIEWING);
     }
-    // ...while explicit-target history is an on-demand target-authenticated
-    // read (plan matrix) and works without a current view.
+    // Channel-scope history has the same current-view requirement as
+    // text/attachment, so it is rejected before view_text.
     let no_view_history = run_command(
         &mut ws,
         json!({"type":"history","request":"history-no-view","scope":"channel","channel":t1}),
     )
     .await;
-    assert!(no_view_history.ok, "{}", no_view_history.message);
-    let history_event = event_of(&no_view_history, "history")
-        .expect("channel history event for non-viewer")
-        .clone();
-    assert_eq!(history_event["channel"], json!(t1));
-    assert!(history_event["messages"].as_array().unwrap().is_empty());
+    assert!(!no_view_history.ok);
+    assert_eq!(no_view_history.message, TEXT_NOT_VIEWING);
 
-    // View t1, send two messages, then unview and prove history still reads
-    // the explicit target while a text send requires the view again.
+    // View t1, send two messages, then prove unview rejects both text sends
+    // and channel-scope history for the old target.
     assert!(
         run_command(
             &mut ws,
@@ -3600,6 +3596,21 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
     .await;
     assert!(!after_unview.ok);
     assert_eq!(after_unview.message, TEXT_NOT_VIEWING);
+    let after_unview_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"history-after-unview","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(!after_unview_history.ok);
+    assert_eq!(after_unview_history.message, TEXT_NOT_VIEWING);
+    assert!(
+        run_command(
+            &mut ws,
+            json!({"type":"view_text","request":"view-t1-again","channel":t1})
+        )
+        .await
+        .ok
+    );
     let t1_history = run_command(
         &mut ws,
         json!({"type":"history","request":"t1-history","scope":"channel","channel":t1}),
@@ -3618,7 +3629,7 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
         .collect();
     assert_eq!(t1_texts, vec!["while in voice", "m2 on t1", "m1 on t1"]);
 
-    // A cursor is bound to scope+target: a t1 cursor cannot be replayed on t2.
+    // A cursor is bound to scope+target (replayed on t2 after switching).
     let page = run_command(
         &mut ws,
         json!({"type":"history","request":"t1-page","scope":"channel","channel":t1,"limit":1}),
@@ -3629,15 +3640,11 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
         .as_str()
         .expect("pagination cursor")
         .to_owned();
-    let wrong_target = run_command(
-        &mut ws,
-        json!({"type":"history","request":"wrong-cursor","scope":"channel","channel":t2,"before":cursor}),
-    )
-    .await;
-    assert!(!wrong_target.ok);
-    assert_eq!(wrong_target.message, "历史游标无效");
 
-    // View t2, send there, and prove t1/t2 messages and audiences stay isolated.
+    // View t2, send there, and prove t1/t2 messages and audiences stay
+    // isolated: channel-scope history for the old channel is rejected once the
+    // view has moved, while the new target is readable and its cursor binding
+    // rejects the old t1 cursor.
     assert!(
         run_command(
             &mut ws,
@@ -3652,6 +3659,20 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
     )
     .await;
     assert!(t2_sent.ok, "{}", t2_sent.message);
+    let old_channel_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"history-old-channel","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(!old_channel_history.ok);
+    assert_eq!(old_channel_history.message, TEXT_NOT_VIEWING);
+    let wrong_target = run_command(
+        &mut ws,
+        json!({"type":"history","request":"wrong-cursor","scope":"channel","channel":t2,"before":cursor}),
+    )
+    .await;
+    assert!(!wrong_target.ok);
+    assert_eq!(wrong_target.message, "历史游标无效");
     let t2_history = run_command(
         &mut ws,
         json!({"type":"history","request":"t2-history","scope":"channel","channel":t2}),
@@ -3677,7 +3698,7 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
     assert_eq!(t1_not_current.message, TEXT_NOT_VIEWING);
 
     // Server-scope history stays channel-less and does not expose channel
-    // messages; it is usable without text_view.
+    // messages; it is usable regardless of the current text_view.
     let server_history = run_command(
         &mut ws,
         json!({"type":"history","request":"server-history","scope":"server"}),
@@ -4593,6 +4614,231 @@ async fn v2_text_password_set_clears_all_v2_views_and_unlocks_but_legacy_current
     a_ws.close(None).await.unwrap();
     b_ws.close(None).await.unwrap();
     l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn history_rejects_a_user_without_subscribe_on_an_unprotected_text_channel() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-history-no-sub",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let no_sub = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-history-no-sub-group",
+        GroupKind::Server,
+        vec![ViewChannel, ReadMessages, ListFiles],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_server_groups(&mut admin_ws, &uid, vec![no_sub]).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "history-no-sub").await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    assert_eq!(
+        member(&welcome["snapshot"], &uid).unwrap()["channel"],
+        Value::Null
+    );
+    // ViewChannel+ReadMessages exist, but Subscribe is missing: neither
+    // view_text nor channel-scope history can pass on this unprotected target.
+    let history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"no-sub-history","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(!history.ok);
+    assert_eq!(history.message, TEXT_VIEW_PERMISSION_REJECTED);
+    let view = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"no-sub-view","channel":text}),
+    )
+    .await;
+    assert!(!view.ok);
+    assert_eq!(view.message, TEXT_VIEW_PERMISSION_REJECTED);
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn history_is_rejected_after_unview_text() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-history-unview",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-history-unview-writer",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &text, Some(writer)).await;
+    let (mut ws, _) = login_v2(&server, &key, &public, "history-unview").await;
+    assert!(
+        run_command(
+            &mut ws,
+            json!({"type":"view_text","request":"unview-test-view","channel":text})
+        )
+        .await
+        .ok
+    );
+    let sent = run_command(
+        &mut ws,
+        json!({"type":"text","request":"unview-test-send","channel":text,"text":"still here"}),
+    )
+    .await;
+    assert!(sent.ok, "{}", sent.message);
+    let while_viewing = run_command(
+        &mut ws,
+        json!({"type":"history","request":"unview-history-ok","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(while_viewing.ok, "{}", while_viewing.message);
+    assert!(
+        event_of(&while_viewing, "history").is_some_and(|event| event["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["text"] == "still here"))
+    );
+    let unview = run_command(
+        &mut ws,
+        json!({"type":"unview_text","request":"unview-test"}),
+    )
+    .await;
+    assert!(unview.ok, "{}", unview.message);
+    let after_unview = run_command(
+        &mut ws,
+        json!({"type":"history","request":"unview-history-denied","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(!after_unview.ok);
+    assert_eq!(after_unview.message, TEXT_NOT_VIEWING);
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn history_is_rejected_for_the_old_channel_after_switching_view() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-history-switch-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-history-switch-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-history-switch-writer",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &t1, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &uid, &t2, Some(writer)).await;
+    let (mut ws, _) = login_v2(&server, &key, &public, "history-switch").await;
+    assert!(
+        run_command(
+            &mut ws,
+            json!({"type":"view_text","request":"switch-view-one","channel":t1})
+        )
+        .await
+        .ok
+    );
+    let sent_one = run_command(
+        &mut ws,
+        json!({"type":"text","request":"switch-send-one","channel":t1,"text":"message on one"}),
+    )
+    .await;
+    assert!(sent_one.ok, "{}", sent_one.message);
+    assert!(
+        run_command(
+            &mut ws,
+            json!({"type":"view_text","request":"switch-view-two","channel":t2})
+        )
+        .await
+        .ok
+    );
+    let sent_two = run_command(
+        &mut ws,
+        json!({"type":"text","request":"switch-send-two","channel":t2,"text":"message on two"}),
+    )
+    .await;
+    assert!(sent_two.ok, "{}", sent_two.message);
+    let old_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"switch-old-history","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(!old_history.ok);
+    assert_eq!(old_history.message, TEXT_NOT_VIEWING);
+    let current_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"switch-current-history","scope":"channel","channel":t2}),
+    )
+    .await;
+    assert!(current_history.ok, "{}", current_history.message);
+    let event = event_of(&current_history, "history").expect("current history event");
+    assert_eq!(event["channel"], json!(t2));
+    let texts: Vec<&str> = event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["text"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["message on two"]);
+    ws.close(None).await.unwrap();
     admin_ws.close(None).await.unwrap();
     server.stop().await;
 }
@@ -5596,8 +5842,9 @@ async fn explicit_targets_share_message_and_history_buckets_and_view_text_has_it
     assert!(!third.ok);
     assert_eq!(third.message, MESSAGE_RATE_REJECTED);
 
-    // Switching views and then reading history across both targets hits the
-    // unchanged history bucket (shared per UID, not per target).
+    // Reading history across both targets requires switching the current view
+    // (view bucket has spare capacity); the history bucket remains per UID and
+    // is shared across the two targets.
     assert!(
         run_command(
             &mut r_ws,
@@ -5606,17 +5853,32 @@ async fn explicit_targets_share_message_and_history_buckets_and_view_text_has_it
         .await
         .ok
     );
+    let mut current = t1.clone();
     let mut history_rate_limited = false;
-    for index in 0..14 {
-        let target = if index % 2 == 0 { &t1 } else { &t2 };
-        let outcome = run_command(
-            &mut r_ws,
-            json!({"type":"history","request":format!("rate-history-{index}"),"scope":"channel","channel":target}),
-        )
-        .await;
-        if !outcome.ok {
-            assert_eq!(outcome.message, HISTORY_RATE_REJECTED);
-            history_rate_limited = true;
+    for (chunk, target) in [&t1, &t2, &t1, &t2].into_iter().enumerate() {
+        if current != *target {
+            let viewed = run_command(
+                &mut r_ws,
+                json!({"type":"view_text","request":format!("rate-view-{chunk}"),"channel":target}),
+            )
+            .await;
+            assert!(viewed.ok, "{}", viewed.message);
+            current = target.clone();
+        }
+        for sub in 0..4 {
+            let index = chunk * 4 + sub;
+            let outcome = run_command(
+                &mut r_ws,
+                json!({"type":"history","request":format!("rate-history-{index}"),"scope":"channel","channel":target}),
+            )
+            .await;
+            if !outcome.ok {
+                assert_eq!(outcome.message, HISTORY_RATE_REJECTED);
+                history_rate_limited = true;
+                break;
+            }
+        }
+        if history_rate_limited {
             break;
         }
     }
