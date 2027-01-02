@@ -22,7 +22,8 @@ use ycall_server::{
     identity,
     permissions::{Capability, Capability::*, GroupInput, GroupKind},
     protocol::{
-        ChannelKind, ChannelLifetime, ChannelPasswordChange, ChannelUpdate, ManagementCommand,
+        ChannelKind, ChannelLifetime, ChannelPasswordChange, ChannelUpdate, FileLimits,
+        ManagementCommand,
     },
     server::{router, App},
     store::{AdminActor, Store},
@@ -40,7 +41,6 @@ const TEXT_TARGET_UNAVAILABLE: &str = "频道不存在或没有访问权限";
 const TEXT_REQUIRED: &str = "请指定目标频道";
 const TEXT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送文字";
 const ATTACHMENT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送附件";
-const HISTORY_VOICE_REJECTED: &str = "语音频道不支持读取文字历史";
 const TEXT_VIEW_PERMISSION_REJECTED: &str = "没有查看此频道消息的权限";
 const TEXT_READ_PERMISSION_REJECTED: &str = "没有读取此频道消息的权限";
 const TEXT_PASSWORD_REQUIRED: &str = "此频道需要密码，请先查看该频道并输入密码";
@@ -61,6 +61,14 @@ fn key() -> (SigningKey, String) {
 
 fn uid_of(public: &str) -> String {
     identity::key(public).unwrap().0
+}
+fn tiny_png() -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
 }
 
 struct TestServer {
@@ -816,6 +824,157 @@ async fn legacy_snapshots_hide_v2_voice_less_members_and_never_expose_null() {
     d_ws.close(None).await.unwrap();
     a_ws.close(None).await.unwrap();
     b_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn pure_v2_text_attachment_upload_publish_and_download_end_to_end() {
+    // No legacy connection exists in this test (and legacy Auth is denied):
+    // the whole text-channel attachment path is v2-only.
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-pure-attachment",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-pure-attachment-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &t1, Some(writer)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "pure-v2").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let image = tiny_png();
+
+    // Before view_text, attachment upload to the Text target is rejected even
+    // though the user has View+Read+Text+AttachFiles there.
+    let not_viewing = client
+        .put(format!(
+            "{}/api/ycall/attachments/{t1}/before-view.png",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .body(image.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_viewing.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // v2 attachment upload to a Voice target is a type error (409) before any
+    // row/quota is created.
+    let voice = client
+        .put(format!(
+            "{}/api/ycall/attachments/lobby-voice/denied.png",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .body(image.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(voice.status(), reqwest::StatusCode::CONFLICT);
+    let voice_body: Value = voice.json().await.unwrap();
+    assert_eq!(voice_body["message"], "语音频道不支持上传附件");
+
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"pure-view","channel":t1}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+    let draft = upload_draft(&server, &token, &t1, "pure.png", &image).await;
+    let file_id = draft["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("draft id missing: {draft}"))
+        .to_owned();
+    let published = run_command(
+        &mut ws,
+        json!({"type":"attachment","request":"pure-publish","channel":t1,"file":file_id,"text":"pure v2 caption"}),
+    )
+    .await;
+    assert!(published.ok, "{}", published.message);
+    let event = event_of(&published, "attachment").expect("publisher attachment event");
+    assert_eq!(event["channel"], json!(t1));
+    assert_eq!(event["file"]["id"], json!(file_id));
+
+    let history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"pure-history","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let history_event = event_of(&history, "history").expect("pure v2 history");
+    assert!(history_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["text"] == "pure v2 caption"
+            && message["attachment"]["id"] == json!(file_id)));
+
+    // Preview and thumbnail require ReadMessages only (the user has it).
+    for route in ["preview", "thumbnail"] {
+        let response = client
+            .get(format!(
+                "{}/api/ycall/attachments/{t1}/{file_id}/{route}",
+                server.audience
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{route} failed");
+        assert!(!response.bytes().await.unwrap().is_empty());
+    }
+
+    // Ticket download returns the original bytes and is one-time.
+    let ticket = client
+        .post(format!(
+            "{}/api/ycall/attachments/{t1}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket.status(), reqwest::StatusCode::OK);
+    let ticket: Value = ticket.json().await.unwrap();
+    let path = ticket["path"].as_str().expect("attachment ticket path");
+    let download = client
+        .get(format!("{}{path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), reqwest::StatusCode::OK);
+    assert_eq!(download.bytes().await.unwrap().as_ref(), image.as_slice());
+    let replay = client
+        .get(format!("{}{path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    ws.close(None).await.unwrap();
     admin_ws.close(None).await.unwrap();
     server.stop().await;
 }
@@ -2676,7 +2835,7 @@ async fn list_files(
 }
 
 #[tokio::test]
-async fn v2_voice_less_http_file_access_is_denied_while_current_channel_paths_remain() {
+async fn v2_http_file_access_uses_explicit_targets_while_legacy_requires_current_channel() {
     let (server, admin) = start_with_admin(LegacyClients::Allow).await;
     let mut admin_ws = login_admin(&server, &admin).await;
     let no_join = create_group(
@@ -2709,30 +2868,284 @@ async fn v2_voice_less_http_file_access_is_denied_while_current_channel_paths_re
     let (mut l_ws, l_welcome) = login_legacy(&server, &l_key, &l_public, "http-L").await;
     let l_token = l_welcome["session"].as_str().unwrap().to_owned();
 
-    // v2 voice-less session: no current channel, so the unchanged HTTP file
-    // path denies it (stage 4 replaces this with target-based authorization).
+    // Stage 4: v2 HTTP authorization uses the explicit target channel, not a
+    // current voice location or text view. A voice-less session with
+    // View+ListFiles may list both Text and Voice channel files.
     for channel in ["lobby-voice", "lobby-text"] {
         let (status, body) = list_files(&server, &n_token, channel).await;
-        assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{channel}: {body}");
-        assert!(body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("没有此频道的文件操作权限"));
+        assert_eq!(status, reqwest::StatusCode::OK, "{channel}: {body}");
+        assert!(body["files"].is_array());
     }
-    // Stage 2 does not change HTTP authorization: legacy and v2-with-voice
-    // sessions still use the old current-channel file path.
-    let (status, body) = list_files(&server, &v_token, "lobby-voice").await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    assert!(body["files"].is_array());
-    let (status, _) = list_files(&server, &v_token, "lobby-text").await;
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    // A v2 voice session likewise lists a Text target (and its own Voice
+    // target) by explicit path, then keeps that access after leave_voice.
+    for channel in ["lobby-voice", "lobby-text"] {
+        let (status, body) = list_files(&server, &v_token, channel).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{channel}: {body}");
+    }
+    let left = run_command(
+        &mut v_ws,
+        json!({"type":"leave_voice","request":"http-leave-voice"}),
+    )
+    .await;
+    assert!(left.ok, "{}", left.message);
+    for channel in ["lobby-voice", "lobby-text"] {
+        let (status, body) = list_files(&server, &v_token, channel).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{channel}: {body}");
+    }
+    // Legacy HTTP behavior is unchanged: the path must equal its single
+    // current channel. It cannot use target auth to list another channel.
     let (status, body) = list_files(&server, &l_token, "lobby-voice").await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert!(body["files"].is_array());
+    let (status, body) = list_files(&server, &l_token, "lobby-text").await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert!(body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("没有此频道的文件操作权限"));
 
     n_ws.close(None).await.unwrap();
     v_ws.close(None).await.unwrap();
     l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn voice_archive_history_and_attachments_are_read_only_for_v2() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-voice-archive-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    let image = tiny_png();
+
+    // Seed a legacy Voice archive: only a legacy session may write to Voice
+    // during the transition, and v2 must read it back through D2.
+    let (l_key, l_public) = key();
+    let l_uid = uid_of(&l_public);
+    server
+        .app
+        .store
+        .authenticate(l_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &l_uid, "lobby-voice", Some(writer)).await;
+    let (mut l_ws, l_welcome) = login_legacy(&server, &l_key, &l_public, "voice-archive-L").await;
+    let l_token = l_welcome["session"].as_str().unwrap().to_owned();
+    let draft = upload_draft(&server, &l_token, "lobby-voice", "legacy-voice.png", &image).await;
+    let file_id = draft["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("legacy voice draft id missing: {draft}"))
+        .to_owned();
+    let legacy_published = run_command(
+        &mut l_ws,
+        json!({"type":"attachment","request":"legacy-voice-publish","file":file_id,"text":"legacy voice archive"}),
+    )
+    .await;
+    assert!(legacy_published.ok, "{}", legacy_published.message);
+
+    // A current v2 voice member can read the archive history, preview,
+    // thumbnail, ticket and download the old attachment.
+    let (v_key, v_public) = key();
+    let v_uid = uid_of(&v_public);
+    server
+        .app
+        .store
+        .authenticate(v_public.clone(), String::new())
+        .await
+        .unwrap();
+    let (mut v_ws, v_welcome) = login_v2(&server, &v_key, &v_public, "voice-archive-V").await;
+    let v_token = v_welcome["session"].as_str().unwrap().to_owned();
+    assert_eq!(
+        member(&v_welcome["snapshot"], &v_uid).unwrap()["channel"],
+        json!("lobby-voice")
+    );
+    let history = run_command(
+        &mut v_ws,
+        json!({"type":"history","request":"v-voice-history","scope":"channel","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let history_event = event_of(&history, "history").expect("voice archive history");
+    assert_eq!(history_event["channel"], json!("lobby-voice"));
+    assert!(history_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["text"] == "legacy voice archive"
+            && message["attachment"]["id"] == json!(file_id)));
+
+    let client = reqwest::Client::new();
+    for route in ["preview", "thumbnail"] {
+        let response = client
+            .get(format!(
+                "{}/api/ycall/attachments/lobby-voice/{file_id}/{route}",
+                server.audience
+            ))
+            .bearer_auth(&v_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{route}");
+        assert!(!response.bytes().await.unwrap().is_empty());
+    }
+    let ticket = client
+        .post(format!(
+            "{}/api/ycall/attachments/lobby-voice/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&v_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket.status(), reqwest::StatusCode::OK);
+    let ticket: Value = ticket.json().await.unwrap();
+    let path = ticket["path"].as_str().expect("voice archive ticket path");
+    let download = client
+        .get(format!("{}{path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), reqwest::StatusCode::OK);
+    assert_eq!(download.bytes().await.unwrap().as_ref(), image.as_slice());
+
+    // A voice-less v2 user with View+ReadMessages (and no JoinVoice,
+    // Subscribe, Download or current membership) can also read the archive:
+    // D2 does not require text_view/Subscribe/current voice membership for an
+    // unprotected Voice target.
+    let reader = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-voice-archive-reader",
+        GroupKind::Server,
+        vec![ViewChannel, ReadMessages, ListFiles],
+    )
+    .await;
+    let (n_key, n_public) = key();
+    let n_uid = uid_of(&n_public);
+    server
+        .app
+        .store
+        .authenticate(n_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_server_groups(&mut admin_ws, &n_uid, vec![reader]).await;
+    let (mut n_ws, n_welcome) = login_v2(&server, &n_key, &n_public, "voice-archive-N").await;
+    let n_token = n_welcome["session"].as_str().unwrap().to_owned();
+    assert_eq!(
+        member(&n_welcome["snapshot"], &n_uid).unwrap()["channel"],
+        Value::Null
+    );
+    let n_history = run_command(
+        &mut n_ws,
+        json!({"type":"history","request":"n-voice-history","scope":"channel","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(n_history.ok, "{}", n_history.message);
+    let n_event = event_of(&n_history, "history").expect("voice-less archive history");
+    assert_eq!(n_event["channel"], json!("lobby-voice"));
+    let n_ticket = client
+        .post(format!(
+            "{}/api/ycall/attachments/lobby-voice/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&n_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(n_ticket.status(), reqwest::StatusCode::OK);
+    let n_ticket: Value = n_ticket.json().await.unwrap();
+    let n_path = n_ticket["path"]
+        .as_str()
+        .expect("voice-less archive ticket");
+    let n_download = client
+        .get(format!("{}{n_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(n_download.status(), reqwest::StatusCode::OK);
+    assert_eq!(n_download.bytes().await.unwrap().as_ref(), image.as_slice());
+
+    // v2 writes to Voice remain rejected: HTTP upload 409, WS publish/text and
+    // view_text all report the precise Voice type errors.
+    let denied_upload = client
+        .put(format!(
+            "{}/api/ycall/attachments/lobby-voice/v2-denied.png",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&v_token)
+        .body(image.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_upload.status(), reqwest::StatusCode::CONFLICT);
+    let denied_body: Value = denied_upload.json().await.unwrap();
+    assert_eq!(denied_body["message"], "语音频道不支持上传附件");
+    for (frame, expected) in [
+        (
+            json!({"type":"attachment","request":"v-voice-attach","channel":"lobby-voice","file":file_id,"text":"x"}),
+            "语音频道不支持发送附件",
+        ),
+        (
+            json!({"type":"text","request":"v-voice-text","channel":"lobby-voice","text":"x"}),
+            "语音频道不支持发送文字",
+        ),
+        (
+            json!({"type":"view_text","request":"v-voice-view","channel":"lobby-voice"}),
+            "只能查看文字频道，不能查看语音频道",
+        ),
+    ] {
+        let outcome = run_command(&mut v_ws, frame).await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.message, expected);
+    }
+
+    // Legacy writes still extend the archive during the transition; v2 sees
+    // the new legacy message on its next explicit history read.
+    let draft2 = upload_draft(
+        &server,
+        &l_token,
+        "lobby-voice",
+        "legacy-voice-2.png",
+        &image,
+    )
+    .await;
+    let file2 = draft2["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("legacy second draft id missing: {draft2}"))
+        .to_owned();
+    let legacy_published2 = run_command(
+        &mut l_ws,
+        json!({"type":"attachment","request":"legacy-voice-publish-2","file":file2,"text":"legacy voice archive 2"}),
+    )
+    .await;
+    assert!(legacy_published2.ok, "{}", legacy_published2.message);
+    let history2 = run_command(
+        &mut v_ws,
+        json!({"type":"history","request":"v-voice-history-2","scope":"channel","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(history2.ok, "{}", history2.message);
+    let event2 = event_of(&history2, "history").expect("second voice archive history");
+    assert!(event2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["text"] == "legacy voice archive 2"
+            && message["attachment"]["id"] == json!(file2)));
+
+    l_ws.close(None).await.unwrap();
+    v_ws.close(None).await.unwrap();
+    n_ws.close(None).await.unwrap();
     admin_ws.close(None).await.unwrap();
     server.stop().await;
 }
@@ -2952,6 +3365,37 @@ async fn delete_channel_file(server: &TestServer, token: &str, channel: &str, id
         reqwest::StatusCode::NO_CONTENT,
         "channel file delete failed"
     );
+}
+
+/// Start a raw HTTP/1.1 upload and send only part of its declared body.
+async fn raw_partial_put(
+    server: &TestServer,
+    token: &str,
+    path: &str,
+    content_length: usize,
+    initial: &[u8],
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let authority = server.audience.strip_prefix("http://").unwrap();
+    let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let request = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    socket.write_all(initial).await.unwrap();
+    socket.flush().await.unwrap();
+    socket
+}
+
+/// Read a raw HTTP response, tolerating a connection reset after the response.
+async fn raw_http_response(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut response = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut response)).await {
+        Ok(Ok(_)) | Ok(Err(_)) => {}
+        Err(_) => panic!("raw HTTP response timed out"),
+    }
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 async fn frames_for(ws: &mut Socket, duration: Duration) -> Vec<Value> {
@@ -3521,15 +3965,23 @@ async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_
             json!({"type":"attachment","request":"voice-target","channel":voice,"file":"missing"}),
             ATTACHMENT_SEND_VOICE_REJECTED,
         ),
-        (
-            json!({"type":"history","request":"voice-target","scope":"channel","channel":voice}),
-            HISTORY_VOICE_REJECTED,
-        ),
     ] {
         let outcome = run_command(&mut ws, frame).await;
         assert!(!outcome.ok, "{expected}: {outcome:?}");
         assert_eq!(outcome.message, expected);
     }
+    // D2: a Voice channel is a read-only archive for v2. This user has
+    // ViewChannel+ReadMessages and the channel is unprotected, so the old
+    // Voice history is readable without text_view or Subscribe. Writing
+    // (text/attachment) above is still rejected.
+    let voice_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"voice-archive","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(voice_history.ok, "{}", voice_history.message);
+    let voice_event = event_of(&voice_history, "history").expect("voice archive history");
+    assert_eq!(voice_event["channel"], json!(voice));
     // Sending (text or attachment) requires viewing the unprotected target...
     for frame in [
         json!({"type":"text","request":"not-viewing-text","channel":t1,"text":"x"}),
@@ -3939,7 +4391,7 @@ async fn v2_explicit_target_permissions_are_checked_against_the_target() {
         ),
         (
             json!({"type":"history","request":"r-voice","scope":"channel","channel":"lobby-voice"}),
-            HISTORY_VOICE_REJECTED,
+            TEXT_READ_PERMISSION_REJECTED,
         ),
     ] {
         let outcome = run_command(&mut no_read, frame).await;
@@ -4208,7 +4660,7 @@ async fn v2_channel_events_follow_text_view_audience_with_legacy_union_and_serve
 }
 
 #[tokio::test]
-async fn v2_attachment_publish_uses_explicit_text_target_audience_and_history() {
+async fn v2_attachment_upload_publish_uses_explicit_text_target_audience_and_history() {
     let (server, admin) = start_with_admin(LegacyClients::Allow).await;
     let mut admin_ws = login_admin(&server, &admin).await;
     let t1 = create_channel(
@@ -4252,36 +4704,13 @@ async fn v2_attachment_publish_uses_explicit_text_target_audience_and_history() 
     }
     assign_channel_group(&mut admin_ws, &u_uid, &t1, Some(writer)).await;
 
-    // HTTP file auth is still stage-2 current-channel semantics: the v2
-    // uploader first joins t1 with the same identity in a legacy connection to
-    // upload an unpublished draft. The draft keeps owner=t1; v2 then logs in
-    // (takeover), views t1 and publishes it by explicit target.
-    let (mut upload_legacy, upload_welcome) =
-        login_legacy(&server, &u_key, &u_public, "att-upload-legacy").await;
-    let upload_token = upload_welcome["session"].as_str().unwrap().to_owned();
-    let joined = run_command(
-        &mut upload_legacy,
-        json!({"type":"join","request":"upload-join","channel":t1}),
-    )
-    .await;
-    assert!(joined.ok, "{}", joined.message);
-    let draft = upload_draft(
-        &server,
-        &upload_token,
-        &t1,
-        "stage3-draft.txt",
-        b"stage3 attachment bytes",
-    )
-    .await;
-    let file_id = draft["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("draft id missing: {draft}"))
-        .to_owned();
-    upload_legacy.close(None).await.unwrap();
-
+    // Pure v2: the uploader logs in with channel_model=2, views t1 (required
+    // for attachment HTTP upload in stage 4), uploads a draft directly, then
+    // publishes it by explicit target. No legacy session is involved.
     let (mut u_ws, u_welcome) =
         login(&server, &u_key, &u_public, "att-U", "", "", true, Some(2)).await;
     assert_eq!(u_welcome["type"], "welcome", "{u_welcome}");
+    let u_token = u_welcome["session"].as_str().unwrap().to_owned();
     assert_eq!(
         member(&u_welcome["snapshot"], &u_uid).unwrap()["channel"],
         json!("lobby-voice")
@@ -4298,6 +4727,18 @@ async fn v2_attachment_publish_uses_explicit_text_target_audience_and_history() 
         .await
         .ok
     );
+    let draft = upload_draft(
+        &server,
+        &u_token,
+        &t1,
+        "stage4-draft.txt",
+        b"stage4 attachment bytes",
+    )
+    .await;
+    let file_id = draft["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("draft id missing: {draft}"))
+        .to_owned();
     assert!(
         run_command(
             &mut b_ws,
@@ -6033,18 +6474,19 @@ async fn file_deleted_event_follows_text_view_audience_with_legacy_union() {
         .unwrap();
     assign_channel_group(&mut admin_ws, &owner_uid, &t1, Some(ops)).await;
 
-    // Legacy owner uploads/deletes a channel file while on t1; HTTP file auth
-    // remains current-channel (stage 4), but the resulting FileDeleted event
-    // follows the new channel-event audience.
+    // A v2 owner uploads/deletes a channel file in the explicit target t1.
+    // HTTP target auth now reaches this path directly; FileDeleted follows the
+    // stage-3 viewer audience (owner must view t1 to receive its own event)
+    // plus legacy current-channel members.
     let (mut owner_ws, owner_welcome) =
-        login_legacy(&server, &owner_key, &owner_public, "file-owner").await;
+        login_v2(&server, &owner_key, &owner_public, "file-owner").await;
     let owner_token = owner_welcome["session"].as_str().unwrap().to_owned();
-    let joined = run_command(
+    let owner_view = run_command(
         &mut owner_ws,
-        json!({"type":"join","request":"owner-join","channel":t1}),
+        json!({"type":"view_text","request":"owner-view","channel":t1}),
     )
     .await;
-    assert!(joined.ok, "{}", joined.message);
+    assert!(owner_view.ok, "{}", owner_view.message);
     let (a_key, a_public) = key();
     let (mut a_ws, _) = login_v2(&server, &a_key, &a_public, "file-A").await;
     let (c_key, c_public) = key();
@@ -6474,6 +6916,1620 @@ async fn password_set_cleans_temporary_text_channels_unless_a_legacy_current_occ
     a_ws.close(None).await.unwrap();
     b_ws.close(None).await.unwrap();
     l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn voice_password_unlock_and_membership_control_archive_and_files() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let voice = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-protected-voice",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-protected-voice-ops",
+        GroupKind::Channel,
+        vec![Upload, Download, RenameFiles, DeleteFiles],
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: voice.clone(),
+            password: Some("voice-secret".into()),
+        },
+    )
+    .await;
+    let (u_key, u_public) = key();
+    let u_uid = uid_of(&u_public);
+    server
+        .app
+        .store
+        .authenticate(u_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &u_uid, &voice, Some(ops)).await;
+    let (mut u_ws, u_welcome) = login_v2(&server, &u_key, &u_public, "protected-voice-U").await;
+    let u_token = u_welcome["session"].as_str().unwrap().to_owned();
+    assert_eq!(
+        member(&u_welcome["snapshot"], &u_uid).unwrap()["channel"],
+        json!("lobby-voice")
+    );
+    let client = reqwest::Client::new();
+
+    // Not a member and not unlocked: archive and target files require the
+    // password; no row or quota is created by the rejected upload.
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"locked-voice-history","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(!history.ok);
+    assert_eq!(history.message, TEXT_PASSWORD_REQUIRED);
+    let (status, body) = list_files(&server, &u_token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["message"], TEXT_PASSWORD_REQUIRED);
+    let upload = client
+        .put(format!(
+            "{}/api/ycall/files/{voice}/locked.txt",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&u_token)
+        .body("locked")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), reqwest::StatusCode::FORBIDDEN);
+    let upload_body: Value = upload.json().await.unwrap();
+    assert_eq!(upload_body["message"], TEXT_PASSWORD_REQUIRED);
+
+    let wrong = run_command(
+        &mut u_ws,
+        json!({"type":"join","request":"wrong-voice-join","channel":voice,"password":"wrong"}),
+    )
+    .await;
+    assert!(!wrong.ok);
+    assert_eq!(wrong.message, "频道密码不正确");
+    let joined = run_command(
+        &mut u_ws,
+        json!({"type":"join","request":"voice-join","channel":voice,"password":"voice-secret"}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+
+    // Current membership + verified password unlock the archive and files.
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"member-voice-history","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let (status, body) = list_files(&server, &u_token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let uploaded = upload_channel_file(
+        &server,
+        &u_token,
+        &voice,
+        "voice-file.txt",
+        b"voice file bytes",
+    )
+    .await;
+    let file_id = uploaded["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("voice file id missing: {uploaded}"))
+        .to_owned();
+    let ticket = client
+        .post(format!(
+            "{}/api/ycall/files/{voice}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&u_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket.status(), reqwest::StatusCode::OK);
+    let ticket: Value = ticket.json().await.unwrap();
+    let old_path = ticket["path"].as_str().unwrap().to_owned();
+
+    // Leaving keeps the verified unlock; a non-member can still read the
+    // archive and use target files/tickets.
+    let left = run_command(
+        &mut u_ws,
+        json!({"type":"leave_voice","request":"voice-leave"}),
+    )
+    .await;
+    assert!(left.ok, "{}", left.message);
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"unlocked-voice-history","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let (status, body) = list_files(&server, &u_token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    // Password Set clears every v2 unlock and revokes the target's transfers
+    // and tickets; the old ticket cannot be revived by a later unlock.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: voice.clone(),
+            password: Some("voice-secret-2".into()),
+        },
+    )
+    .await;
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"set-locked-history","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(!history.ok);
+    assert_eq!(history.message, TEXT_PASSWORD_REQUIRED);
+    let (status, body) = list_files(&server, &u_token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["message"], TEXT_PASSWORD_REQUIRED);
+    let old_ticket = client
+        .get(format!("{}{old_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_ticket.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "old ticket survived password Set: {}",
+        old_ticket.status()
+    );
+
+    // Re-join with the new password, then Set again while the user is a
+    // current member: membership is not kicked, unlock is cleared, and the
+    // current-member exemption still permits archive/file reads.
+    let joined = run_command(
+        &mut u_ws,
+        json!({"type":"join","request":"voice-join-2","channel":voice,"password":"voice-secret-2"}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: voice.clone(),
+            password: Some("voice-secret-3".into()),
+        },
+    )
+    .await;
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"member-after-set-history","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let (status, body) = list_files(&server, &u_token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let left = run_command(
+        &mut u_ws,
+        json!({"type":"leave_voice","request":"voice-leave-2"}),
+    )
+    .await;
+    assert!(left.ok, "{}", left.message);
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"after-leave-set-history","scope":"channel","channel":voice}),
+    )
+    .await;
+    assert!(!history.ok);
+    assert_eq!(history.message, TEXT_PASSWORD_REQUIRED);
+    let (status, body) = list_files(&server, &u_token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["message"], TEXT_PASSWORD_REQUIRED);
+
+    // Auth on a protected default voice also records its unlock: after
+    // leave_voice the user can still read that archive and files until Set.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: "lobby-voice".into(),
+            password: Some("default-voice-secret".into()),
+        },
+    )
+    .await;
+    let (a_key, a_public) = key();
+    let (mut a_ws, a_welcome) = login(
+        &server,
+        &a_key,
+        &a_public,
+        "protected-default-auth",
+        "",
+        "default-voice-secret",
+        false,
+        Some(2),
+    )
+    .await;
+    assert_eq!(a_welcome["type"], "welcome", "{a_welcome}");
+    let a_token = a_welcome["session"].as_str().unwrap().to_owned();
+    let left = run_command(
+        &mut a_ws,
+        json!({"type":"leave_voice","request":"default-leave"}),
+    )
+    .await;
+    assert!(left.ok, "{}", left.message);
+    let history = run_command(
+        &mut a_ws,
+        json!({"type":"history","request":"default-unlocked-history","scope":"channel","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let (status, body) = list_files(&server, &a_token, "lobby-voice").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: "lobby-voice".into(),
+            password: Some("default-voice-secret-2".into()),
+        },
+    )
+    .await;
+    let history = run_command(
+        &mut a_ws,
+        json!({"type":"history","request":"default-set-history","scope":"channel","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(!history.ok);
+    assert_eq!(history.message, TEXT_PASSWORD_REQUIRED);
+
+    u_ws.close(None).await.unwrap();
+    a_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_channel_files_authorize_explicit_text_and_voice_targets() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-files-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let voice = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-files-voice",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-files-ops",
+        GroupKind::Channel,
+        vec![Upload, Download, RenameFiles, DeleteFiles],
+    )
+    .await;
+    let (u_key, u_public) = key();
+    let uid = uid_of(&u_public);
+    server
+        .app
+        .store
+        .authenticate(u_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &text, Some(ops.clone())).await;
+    assign_channel_group(&mut admin_ws, &uid, &voice, Some(ops)).await;
+    let (mut ws, welcome) = login_v2(&server, &u_key, &u_public, "files-target").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let left = run_command(
+        &mut ws,
+        json!({"type":"leave_voice","request":"files-leave"}),
+    )
+    .await;
+    assert!(left.ok, "{}", left.message);
+    let client = reqwest::Client::new();
+    let image = tiny_png();
+
+    // Both Text and Voice channel files work from a voice-less v2 session and
+    // without text_view; target permissions are the only file gate.
+    let mut ids = Vec::new();
+    for (channel, name) in [(&text, "text-file.png"), (&voice, "voice-file.png")] {
+        let uploaded = upload_channel_file(&server, &token, channel, name, &image).await;
+        ids.push((
+            channel.clone(),
+            uploaded["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("file id missing: {uploaded}"))
+                .to_owned(),
+        ));
+        let (status, body) = list_files(&server, &token, channel).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{channel}: {body}");
+        assert!(body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["name"] == json!(name)));
+        // Folder creation uses the target Upload permission too.
+        let folder = client
+            .post(format!("{}/api/ycall/folders/{channel}", server.audience))
+            .header("origin", &server.audience)
+            .bearer_auth(&token)
+            .json(&json!({"name":"docs","directory":"/"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            folder.status(),
+            reqwest::StatusCode::CREATED,
+            "{channel} folder"
+        );
+    }
+
+    let (text_id, voice_id) = (&ids[0].1, &ids[1].1);
+    // Rename and preview a Text target file while never viewing that Text
+    // channel; download via ticket and delete a Voice target file.
+    let renamed = client
+        .post(format!(
+            "{}/api/ycall/files/{text}/{text_id}/rename",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .json(&json!({"name":"text-renamed.png"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), reqwest::StatusCode::NO_CONTENT);
+    let (status, body) = list_files(&server, &token, &text).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(body["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["name"] == "text-renamed.png"));
+    for (channel, id) in [(&text, text_id), (&voice, voice_id)] {
+        let preview = client
+            .get(format!(
+                "{}/api/ycall/files/{channel}/{id}/preview",
+                server.audience
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.status(),
+            reqwest::StatusCode::OK,
+            "{channel} preview"
+        );
+        assert!(!preview.bytes().await.unwrap().is_empty());
+        let ticket = client
+            .post(format!(
+                "{}/api/ycall/files/{channel}/{id}/ticket",
+                server.audience
+            ))
+            .header("origin", &server.audience)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ticket.status(), reqwest::StatusCode::OK, "{channel} ticket");
+        let ticket: Value = ticket.json().await.unwrap();
+        let path = ticket["path"].as_str().expect("channel file ticket path");
+        let download = client
+            .get(format!("{}{path}", server.audience))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(download.status(), reqwest::StatusCode::OK);
+        assert_eq!(download.bytes().await.unwrap().as_ref(), image.as_slice());
+    }
+    let deleted = client
+        .delete(format!(
+            "{}/api/ycall/files/{voice}/{voice_id}",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+    let (status, body) = list_files(&server, &token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(body["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| file["id"] != json!(voice_id)));
+
+    // Direction capabilities stay independent: a user with Upload+ListFiles
+    // but no Download can upload/list, while ticket creation is denied.
+    let no_download = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-files-no-download",
+        GroupKind::Server,
+        vec![ViewChannel, Subscribe, ReadMessages, ListFiles],
+    )
+    .await;
+    let upload_only = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-files-upload-only",
+        GroupKind::Channel,
+        vec![Upload],
+    )
+    .await;
+    let (r_key, r_public) = key();
+    let r_uid = uid_of(&r_public);
+    server
+        .app
+        .store
+        .authenticate(r_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_server_groups(&mut admin_ws, &r_uid, vec![no_download]).await;
+    assign_channel_group(&mut admin_ws, &r_uid, &text, Some(upload_only)).await;
+    let (mut r_ws, r_welcome) = login_v2(&server, &r_key, &r_public, "files-restricted").await;
+    let r_token = r_welcome["session"].as_str().unwrap().to_owned();
+    let restricted = upload_channel_file(
+        &server,
+        &r_token,
+        &text,
+        "restricted.txt",
+        b"uploaded without download",
+    )
+    .await;
+    let restricted_id = restricted["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("restricted upload id missing: {restricted}"))
+        .to_owned();
+    let (status, body) = list_files(&server, &r_token, &text).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let denied_ticket = client
+        .post(format!(
+            "{}/api/ycall/files/{text}/{restricted_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&r_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_ticket.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_voice = client
+        .put(format!(
+            "{}/api/ycall/files/{voice}/restricted.txt",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&r_token)
+        .body("no upload on this target")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_voice.status(), reqwest::StatusCode::FORBIDDEN);
+
+    ws.close(None).await.unwrap();
+    r_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unview_text_cancels_target_transfers_and_tickets_but_keeps_other_target() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-cancel-unview-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-cancel-unview-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-cancel-unview-ops",
+        GroupKind::Channel,
+        vec![Upload, Download, RenameFiles, DeleteFiles],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &t1, Some(ops.clone())).await;
+    assign_channel_group(&mut admin_ws, &uid, &t2, Some(ops)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "cancel-unview").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"cancel-view","channel":t1}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+
+    let one = upload_channel_file(&server, &token, &t1, "one.bin", b"one").await;
+    let one_id = one["id"].as_str().unwrap().to_owned();
+    let two = upload_channel_file(&server, &token, &t2, "two.bin", b"two").await;
+    let two_id = two["id"].as_str().unwrap().to_owned();
+    let large: Vec<u8> = (0..65536).map(|n| (n % 251) as u8).collect();
+    let large_entry = upload_channel_file(&server, &token, &t1, "large.bin", &large).await;
+    let large_id = large_entry["id"].as_str().unwrap().to_owned();
+    let ticket_path = |id: &str, channel: &str| {
+        let client = client.clone();
+        let audience = server.audience.clone();
+        let token = token.clone();
+        let id = id.to_owned();
+        let channel = channel.to_owned();
+        async move {
+            let response = client
+                .post(format!("{audience}/api/ycall/files/{channel}/{id}/ticket"))
+                .header("origin", &audience)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<Value>().await.unwrap()["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let one_ticket = ticket_path(&one_id, &t1).await;
+    let two_ticket = ticket_path(&two_id, &t2).await;
+
+    // Slow the large download, start it, and start a partial upload to t1.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::FileLimits {
+            limits: FileLimits {
+                max_bytes: 50_000_000,
+                upload_bps: 0,
+                download_bps: 1,
+            },
+        },
+    )
+    .await;
+    let slow_ticket = ticket_path(&large_id, &t1).await;
+    let slow = client
+        .get(format!("{}{slow_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slow.status(), reqwest::StatusCode::OK);
+    let mut partial = raw_partial_put(
+        &server,
+        &token,
+        &format!("/api/ycall/files/{t1}/inflight.bin"),
+        1024,
+        b"partial",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // unview_text revokes the whole t1 target scope: in-flight upload and
+    // download stop and the old t1 ticket is rejected, while t2 stays alive.
+    let unview = run_command(
+        &mut ws,
+        json!({"type":"unview_text","request":"cancel-unview"}),
+    )
+    .await;
+    assert!(unview.ok, "{}", unview.message);
+    let partial_response = raw_http_response(&mut partial).await;
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "in-flight upload was not cancelled: {partial_response}"
+    );
+    let slow_body = tokio::time::timeout(Duration::from_secs(3), slow.bytes()).await;
+    assert!(
+        slow_body.is_ok_and(|result| result.is_err()),
+        "in-flight download was not cancelled by unview_text"
+    );
+    let old_one = client
+        .get(format!("{}{one_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_one.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "old t1 ticket survived unview_text: {}",
+        old_one.status()
+    );
+    let two_download = client
+        .get(format!("{}{two_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(two_download.status(), reqwest::StatusCode::OK);
+    assert_eq!(two_download.bytes().await.unwrap().as_ref(), b"two");
+
+    // A new t1 channel-file request is allowed (unlock/View/Download remain);
+    // only the old in-flight operations and tickets were revoked.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::FileLimits {
+            limits: FileLimits::default(),
+        },
+    )
+    .await;
+    let (status, body) = list_files(&server, &token, &t1).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let fresh_ticket = ticket_path(&one_id, &t1).await;
+    let fresh_download = client
+        .get(format!("{}{fresh_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh_download.status(), reqwest::StatusCode::OK);
+    assert_eq!(fresh_download.bytes().await.unwrap().as_ref(), b"one");
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn view_text_switch_cancels_attachment_upload_but_keeps_old_channel_ticket() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-switch-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-switch-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-switch-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles, Upload, Download],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &t1, Some(writer)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "switch-attach").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"switch-view-one","channel":t1}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+
+    // Channel-file upload/ticket on t1 do not require text_view and must
+    // survive switching the view to t2.
+    let file = upload_channel_file(&server, &token, &t1, "keep.bin", b"keep me").await;
+    let file_id = file["id"].as_str().unwrap().to_owned();
+    let ticket = client
+        .post(format!(
+            "{}/api/ycall/files/{t1}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket.status(), reqwest::StatusCode::OK);
+    let ticket: Value = ticket.json().await.unwrap();
+    let path = ticket["path"].as_str().unwrap().to_owned();
+
+    // Attachment upload requires the current view, so switching away cancels
+    // an in-flight upload to the old target.
+    let mut partial = raw_partial_put(
+        &server,
+        &token,
+        &format!("/api/ycall/attachments/{t1}/inflight.png"),
+        1024,
+        b"partial",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let switched = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"switch-view-two","channel":t2}),
+    )
+    .await;
+    assert!(switched.ok, "{}", switched.message);
+    let partial_response = raw_http_response(&mut partial).await;
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "attachment upload was not cancelled on view switch: {partial_response}"
+    );
+
+    // The old t1 channel-file ticket remains valid (only Attach was revoked).
+    let old_ticket = client
+        .get(format!("{}{path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_ticket.status(), reqwest::StatusCode::OK);
+    assert_eq!(old_ticket.bytes().await.unwrap().as_ref(), b"keep me");
+
+    // A new attachment upload to t1 is now rejected because the session is
+    // viewing t2; channel-file listing on t1 still works.
+    let denied = client
+        .put(format!(
+            "{}/api/ycall/attachments/{t1}/denied.png",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .body(tiny_png())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let (status, body) = list_files(&server, &token, &t1).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn leave_voice_cancels_voice_target_but_preserves_text_target_ticket() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let voice = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-leave-voice",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-leave-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-leave-ops",
+        GroupKind::Channel,
+        vec![Upload, Download, RenameFiles, DeleteFiles],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &voice, Some(ops.clone())).await;
+    assign_channel_group(&mut admin_ws, &uid, &text, Some(ops)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "leave-cancel").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let joined = run_command(
+        &mut ws,
+        json!({"type":"join","request":"leave-join","channel":voice}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+
+    let voice_file = upload_channel_file(&server, &token, &voice, "voice.bin", b"voice").await;
+    let voice_id = voice_file["id"].as_str().unwrap().to_owned();
+    let text_file = upload_channel_file(&server, &token, &text, "text.bin", b"text").await;
+    let text_id = text_file["id"].as_str().unwrap().to_owned();
+    let ticket = |channel: String, id: String| {
+        let client = client.clone();
+        let audience = server.audience.clone();
+        let token = token.clone();
+        async move {
+            let response = client
+                .post(format!("{audience}/api/ycall/files/{channel}/{id}/ticket"))
+                .header("origin", &audience)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<Value>().await.unwrap()["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let voice_ticket = ticket(voice.clone(), voice_id.clone()).await;
+    let text_ticket = ticket(text.clone(), text_id).await;
+    let mut partial = raw_partial_put(
+        &server,
+        &token,
+        &format!("/api/ycall/files/{voice}/inflight.bin"),
+        1024,
+        b"partial",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let left = run_command(
+        &mut ws,
+        json!({"type":"leave_voice","request":"leave-cancel"}),
+    )
+    .await;
+    assert!(left.ok, "{}", left.message);
+    let partial_response = raw_http_response(&mut partial).await;
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "voice-target upload was not cancelled by leave_voice: {partial_response}"
+    );
+    let old_voice = client
+        .get(format!("{}{voice_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_voice.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "voice ticket survived leave_voice: {}",
+        old_voice.status()
+    );
+    let text_download = client
+        .get(format!("{}{text_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(text_download.status(), reqwest::StatusCode::OK);
+    assert_eq!(text_download.bytes().await.unwrap().as_ref(), b"text");
+
+    // After leaving, new target requests on the (unprotected) Voice channel
+    // are allowed again; only the old target scope/ticket was revoked.
+    let (status, body) = list_files(&server, &token, &voice).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let fresh_ticket = ticket(voice.clone(), voice_id).await;
+    let fresh_download = client
+        .get(format!("{}{fresh_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh_download.status(), reqwest::StatusCode::OK);
+    assert_eq!(fresh_download.bytes().await.unwrap().as_ref(), b"voice");
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_revocation_cancels_affected_target_directions() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-perm-target",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-perm-ops",
+        GroupKind::Channel,
+        vec![Upload, Download],
+    )
+    .await;
+    let no_download = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-perm-no-download",
+        GroupKind::Server,
+        vec![ViewChannel, Subscribe, ReadMessages, ListFiles],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_server_groups(&mut admin_ws, &uid, vec![no_download]).await;
+    assign_channel_group(&mut admin_ws, &uid, &text, Some(ops)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "perm-target").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let file = upload_channel_file(&server, &token, &text, "perm.bin", b"perm bytes").await;
+    let file_id = file["id"].as_str().unwrap().to_owned();
+    let make_ticket = || {
+        let client = client.clone();
+        let audience = server.audience.clone();
+        let token = token.clone();
+        let text = text.clone();
+        let file_id = file_id.clone();
+        async move {
+            let response = client
+                .post(format!(
+                    "{audience}/api/ycall/files/{text}/{file_id}/ticket"
+                ))
+                .header("origin", &audience)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<Value>().await.unwrap()["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let first_ticket = make_ticket().await;
+    let mut partial = raw_partial_put(
+        &server,
+        &token,
+        &format!("/api/ycall/files/{text}/inflight.bin"),
+        1024,
+        b"partial",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Revoke Upload only: the in-flight upload is cancelled, while the
+    // existing download ticket and new downloads keep working.
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage4-perm-ops",
+        GroupKind::Channel,
+        vec![Download],
+    )
+    .await;
+    let partial_response = raw_http_response(&mut partial).await;
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "in-flight upload was not cancelled by Upload loss: {partial_response}"
+    );
+    let still_valid = client
+        .get(format!("{}{first_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_valid.status(), reqwest::StatusCode::OK);
+    assert_eq!(still_valid.bytes().await.unwrap().as_ref(), b"perm bytes");
+    let second_ticket = make_ticket().await;
+    let new_upload = client
+        .put(format!(
+            "{}/api/ycall/files/{text}/after-upload-loss.bin",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .body("denied")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_upload.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Revoke Download: the remaining ticket is invalidated, while list access
+    // (ListFiles from the server group) remains.
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage4-perm-ops",
+        GroupKind::Channel,
+        vec![],
+    )
+    .await;
+    let invalidated = client
+        .get(format!("{}{second_ticket}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            invalidated.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "download ticket survived Download loss: {}",
+        invalidated.status()
+    );
+    let (status, body) = list_files(&server, &token, &text).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn delete_channel_cancels_target_draft_and_ticket_and_preserves_other_target() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-delete-target-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-delete-target-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-delete-target-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles, Upload, Download],
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &t1, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &uid, &t2, Some(writer)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "delete-target").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let image = tiny_png();
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"delete-view","channel":t1}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+    let draft = upload_draft(&server, &token, &t1, "published.png", &image).await;
+    let attachment_id = draft["id"].as_str().unwrap().to_owned();
+    let published = run_command(
+        &mut ws,
+        json!({"type":"attachment","request":"delete-publish","channel":t1,"file":attachment_id,"text":"to delete"}),
+    )
+    .await;
+    assert!(published.ok, "{}", published.message);
+    let attachment_ticket = client
+        .post(format!(
+            "{}/api/ycall/attachments/{t1}/{attachment_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(attachment_ticket.status(), reqwest::StatusCode::OK);
+    let attachment_ticket: Value = attachment_ticket.json().await.unwrap();
+    let attachment_path = attachment_ticket["path"].as_str().unwrap().to_owned();
+
+    // Unrelated t2 channel-file ticket must survive deletion of t1.
+    let file2 = upload_channel_file(&server, &token, &t2, "keep.bin", b"keep t2").await;
+    let file2_id = file2["id"].as_str().unwrap().to_owned();
+    let ticket2 = client
+        .post(format!(
+            "{}/api/ycall/files/{t2}/{file2_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket2.status(), reqwest::StatusCode::OK);
+    let ticket2: Value = ticket2.json().await.unwrap();
+    let path2 = ticket2["path"].as_str().unwrap().to_owned();
+
+    // An in-flight attachment upload draft to t1 must be cancelled when the
+    // target channel is deleted.
+    let mut partial = raw_partial_put(
+        &server,
+        &token,
+        &format!("/api/ycall/attachments/{t1}/inflight.png"),
+        1024,
+        b"partial",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::DeleteChannel { id: t1.clone() },
+    )
+    .await;
+    let cleared = wait_text_view_cleared(&mut ws, &t1, TEXT_VIEW_CLEARED_DELETED).await;
+    assert_eq!(cleared["channel"], json!(t1));
+    let partial_response = raw_http_response(&mut partial).await;
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "attachment draft was not cancelled by DeleteChannel: {partial_response}"
+    );
+    let old_attachment = client
+        .get(format!("{}{attachment_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_attachment.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "attachment ticket survived DeleteChannel: {}",
+        old_attachment.status()
+    );
+    let other_download = client
+        .get(format!("{}{path2}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_download.status(), reqwest::StatusCode::OK);
+    assert_eq!(other_download.bytes().await.unwrap().as_ref(), b"keep t2");
+    let (status, body) = list_files(&server, &token, &t1).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn file_deleted_voice_target_notifies_legacy_current_member_but_not_v2() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let voice = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-file-event-voice",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-file-event-ops",
+        GroupKind::Channel,
+        vec![Upload, DeleteFiles, ListFiles],
+    )
+    .await;
+    let (actor_key, actor_public) = key();
+    let actor_uid = uid_of(&actor_public);
+    server
+        .app
+        .store
+        .authenticate(actor_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &actor_uid, &voice, Some(ops)).await;
+    let (mut actor_ws, actor_welcome) =
+        login_v2(&server, &actor_key, &actor_public, "file-event-actor").await;
+    let actor_token = actor_welcome["session"].as_str().unwrap().to_owned();
+
+    let (l_key, l_public) = key();
+    let (mut l_ws, _) = login_legacy(&server, &l_key, &l_public, "file-event-L").await;
+    let joined = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-voice-join","channel":voice}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    let (v_key, v_public) = key();
+    let (mut v_ws, _) = login_v2(&server, &v_key, &v_public, "file-event-V").await;
+    let joined = run_command(
+        &mut v_ws,
+        json!({"type":"join","request":"v-voice-join","channel":voice}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    let (t_key, t_public) = key();
+    let (mut t_ws, _) = login_v2(&server, &t_key, &t_public, "file-event-T").await;
+    let viewed = run_command(
+        &mut t_ws,
+        json!({"type":"view_text","request":"t-view","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+
+    let uploaded = upload_channel_file(
+        &server,
+        &actor_token,
+        &voice,
+        "stage4-voice-event.bin",
+        b"voice channel file",
+    )
+    .await;
+    let file_id = uploaded["id"].as_str().unwrap().to_owned();
+    for ws in [
+        &mut admin_ws,
+        &mut actor_ws,
+        &mut l_ws,
+        &mut v_ws,
+        &mut t_ws,
+    ] {
+        drain_frames(ws).await;
+    }
+    delete_channel_file(&server, &actor_token, &voice, &file_id).await;
+
+    // Legacy current-channel members still receive FileDeleted. v2 follows
+    // the stage-3 viewer rule, which has no subscription for a Voice target,
+    // so even the v2 actor and a current v2 voice occupant do not receive it.
+    let legacy_event = until_frame(&mut l_ws, "legacy voice file_deleted", |frame| {
+        frame["type"] == "file_deleted" && frame["file"] == json!(file_id)
+    })
+    .await;
+    assert_eq!(legacy_event["channel"], json!(voice));
+    assert_no_frames_of_type(&mut v_ws, "file_deleted").await;
+    assert_no_frames_of_type(&mut t_ws, "file_deleted").await;
+    assert_no_frames_of_type(&mut actor_ws, "file_deleted").await;
+
+    l_ws.close(None).await.unwrap();
+    v_ws.close(None).await.unwrap();
+    t_ws.close(None).await.unwrap();
+    actor_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn text_password_set_cancels_target_upload_and_old_ticket_stays_dead() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-text-password-target",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage4-text-password-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles, Upload, Download],
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: text.clone(),
+            password: Some("text-secret-1".into()),
+        },
+    )
+    .await;
+    let (key, public) = key();
+    let uid = uid_of(&public);
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &uid, &text, Some(writer)).await;
+    let (mut ws, welcome) = login_v2(&server, &key, &public, "text-password").await;
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::new();
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"text-view","channel":text,"password":"text-secret-1"}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+    let file = upload_channel_file(&server, &token, &text, "file.bin", b"text file").await;
+    let file_id = file["id"].as_str().unwrap().to_owned();
+    let ticket = client
+        .post(format!(
+            "{}/api/ycall/files/{text}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket.status(), reqwest::StatusCode::OK);
+    let ticket: Value = ticket.json().await.unwrap();
+    let old_path = ticket["path"].as_str().unwrap().to_owned();
+    let mut partial = raw_partial_put(
+        &server,
+        &token,
+        &format!("/api/ycall/files/{text}/inflight.bin"),
+        1024,
+        b"partial",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: text.clone(),
+            password: Some("text-secret-2".into()),
+        },
+    )
+    .await;
+    let cleared = wait_text_view_cleared(&mut ws, &text, TEXT_VIEW_CLEARED_PASSWORD).await;
+    assert_eq!(cleared["channel"], json!(text));
+    let partial_response = raw_http_response(&mut partial).await;
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "in-flight upload was not cancelled by Text password Set: {partial_response}"
+    );
+    let old_ticket = client
+        .get(format!("{}{old_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_ticket.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "old Text ticket survived password Set: {}",
+        old_ticket.status()
+    );
+
+    // Re-unlocking with the new password creates a fresh target scope; the
+    // old ticket must stay dead rather than revive with the new unlock.
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"text-view-2","channel":text,"password":"text-secret-2"}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+    let dead = client
+        .get(format!("{}{old_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            dead.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "old ticket revived after re-unlock: {}",
+        dead.status()
+    );
+    let fresh = client
+        .post(format!(
+            "{}/api/ycall/files/{text}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), reqwest::StatusCode::OK);
+    let fresh: Value = fresh.json().await.unwrap();
+    let fresh_path = fresh["path"].as_str().unwrap();
+    let download = client
+        .get(format!("{}{fresh_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), reqwest::StatusCode::OK);
+    assert_eq!(download.bytes().await.unwrap().as_ref(), b"text file");
+    let (status, body) = list_files(&server, &token, &text).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(body["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| file["name"] != "inflight.bin"));
+
+    // Clear is also a password change: it removes the unlock and revokes the
+    // target's tickets, but keeps the current text view (the user can still
+    // read/send) and a new request succeeds without a password.
+    let clear_ticket = client
+        .post(format!(
+            "{}/api/ycall/files/{text}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_ticket.status(), reqwest::StatusCode::OK);
+    let clear_ticket: Value = clear_ticket.json().await.unwrap();
+    let clear_path = clear_ticket["path"].as_str().unwrap().to_owned();
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: text.clone(),
+            password: None,
+        },
+    )
+    .await;
+    let cleared_old = client
+        .get(format!("{}{clear_path}", server.audience))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            cleared_old.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ),
+        "ticket survived password Clear: {}",
+        cleared_old.status()
+    );
+    let history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"clear-history","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(
+        history.ok,
+        "Clear must keep the current view: {}",
+        history.message
+    );
+    let after_clear = client
+        .post(format!(
+            "{}/api/ycall/files/{text}/{file_id}/ticket",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_clear.status(), reqwest::StatusCode::OK);
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn delete_channel_does_not_auto_enter_protected_default_voice_without_unlock() {
+    let (server, admin) = start_with_admin(LegacyClients::Deny).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let other = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage4-delete-protected-other",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: "lobby-voice".into(),
+            password: Some("default-secret-1".into()),
+        },
+    )
+    .await;
+    let (key, public) = key();
+    server
+        .app
+        .store
+        .authenticate(public.clone(), String::new())
+        .await
+        .unwrap();
+    // Default groups include JoinVoice on the protected default voice, so the
+    // user can Auth into it with the password, then move to `other`.
+    let (mut ws, welcome) = login(
+        &server,
+        &key,
+        &public,
+        "protected-fallback",
+        "",
+        "default-secret-1",
+        false,
+        Some(2),
+    )
+    .await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    let joined = run_command(
+        &mut ws,
+        json!({"type":"join","request":"join-other","channel":other}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    // The default voice password changes while the user is in `other`: its
+    // unlock is cleared and it is no longer a current member.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: "lobby-voice".into(),
+            password: Some("default-secret-2".into()),
+        },
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::DeleteChannel { id: other.clone() },
+    )
+    .await;
+    let notice = until_frame(&mut ws, "voice-less deletion notice", |frame| {
+        frame["type"] == "notice" && frame["message"] == "所在频道已删除，当前未加入语音频道"
+    })
+    .await;
+    assert_eq!(notice["message"], "所在频道已删除，当前未加入语音频道");
+
+    // Without a password-verified unlock, the user must not inherit the
+    // protected default voice's archive/file access through deletion fallback.
+    let history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"fallback-history","scope":"channel","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(!history.ok);
+    assert_eq!(history.message, TEXT_PASSWORD_REQUIRED);
+    let token = welcome["session"].as_str().unwrap().to_owned();
+    let (status, body) = list_files(&server, &token, "lobby-voice").await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["message"], TEXT_PASSWORD_REQUIRED);
+
+    ws.close(None).await.unwrap();
     admin_ws.close(None).await.unwrap();
     server.stop().await;
 }

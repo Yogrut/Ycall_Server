@@ -79,6 +79,11 @@ struct Session {
     /// until a password change, channel deletion, or connection end.
     text: RwLock<TextState>,
     files: RwLock<FileScope>,
+    /// v2 target-channel HTTP file scopes. Legacy keeps the single-channel
+    /// `files` scope; v2 creates one scope per target channel (with direction
+    /// tokens) so leaving a target can revoke only its in-flight transfers and
+    /// tickets, and unrelated targets/directions keep running.
+    target_files: RwLock<HashMap<String, FileScope>>,
     access: RwLock<AccessState>,
     priority: Arc<AtomicBool>,
     member: RwLock<Member>,
@@ -123,6 +128,7 @@ struct FileScope {
     message: CancellationToken,
     message_read: CancellationToken,
     download: CancellationToken,
+    list: CancellationToken,
 }
 impl FileScope {
     fn new(parent: &CancellationToken) -> Self {
@@ -132,9 +138,22 @@ impl FileScope {
             message: channel.child_token(),
             message_read: channel.child_token(),
             download: channel.child_token(),
+            list: channel.child_token(),
             channel,
         }
     }
+}
+fn file_scope_token(scope: &FileScope, direction: Option<Direction>) -> CancellationToken {
+    match direction {
+        Some(Direction::Upload) => &scope.upload,
+        Some(Direction::Attach) => &scope.message,
+        Some(Direction::MessageRead) => &scope.message_read,
+        Some(Direction::Rename) => &scope.channel,
+        Some(Direction::Download) => &scope.download,
+        Some(Direction::Delete) => &scope.channel,
+        None => &scope.list,
+    }
+    .clone()
 }
 struct PendingCommand {
     command: Command,
@@ -164,7 +183,7 @@ const TEXT_CHANNEL_REQUIRED: &str = "请指定目标频道";
 const TEXT_VIEW_VOICE_REJECTED: &str = "只能查看文字频道，不能查看语音频道";
 const TEXT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送文字";
 const ATTACHMENT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送附件";
-const HISTORY_VOICE_REJECTED: &str = "语音频道不支持读取文字历史";
+const ATTACHMENT_UPLOAD_VOICE_REJECTED: &str = "语音频道不支持上传附件";
 const TEXT_VIEW_PERMISSION_REJECTED: &str = "没有查看此频道消息的权限";
 const TEXT_READ_PERMISSION_REJECTED: &str = "没有读取此频道消息的权限";
 const TEXT_PASSWORD_REQUIRED: &str = "此频道需要密码，请先查看该频道并输入密码";
@@ -278,6 +297,77 @@ impl Session {
     }
     fn remove_text_unlock(&self, channel: &str) {
         self.text.write().unwrap().unlocked.remove(channel);
+    }
+    /// Revoke all v2 target-channel HTTP uploads/downloads and tickets for one
+    /// target. A later request creates a fresh scope if the session is still
+    /// authorized at that time.
+    fn revoke_target_files(&self, channel: &str) {
+        if let Some(scope) = self.target_files.write().unwrap().remove(channel) {
+            scope.channel.cancel();
+        }
+    }
+    /// Revoke one direction's in-flight operations/tickets for a target while
+    /// keeping other directions alive (used when a view switch invalidates
+    /// attachment uploads but not downloads/channel files/tickets).
+    fn cancel_target_direction(&self, channel: &str, direction: Direction) {
+        let mut scopes = self.target_files.write().unwrap();
+        let Some(scope) = scopes.get_mut(channel) else {
+            return;
+        };
+        match direction {
+            Direction::Upload => {
+                scope.upload.cancel();
+                scope.upload = scope.channel.child_token();
+            }
+            Direction::Attach => {
+                scope.message.cancel();
+                scope.message = scope.channel.child_token();
+            }
+            Direction::MessageRead => {
+                scope.message_read.cancel();
+                scope.message_read = scope.channel.child_token();
+            }
+            Direction::Download => {
+                scope.download.cancel();
+                scope.download = scope.channel.child_token();
+            }
+            Direction::Rename | Direction::Delete => {}
+        }
+    }
+    /// Cancel only the directions whose target capability was lost. View
+    /// loss/deletion/password invalidation removes the whole scope elsewhere;
+    /// this preserves unrelated directions on the same target.
+    fn cancel_lost_target_directions(
+        &self,
+        channel: &str,
+        previous: &AccessState,
+        current: &AccessState,
+    ) {
+        let mut scopes = self.target_files.write().unwrap();
+        let Some(scope) = scopes.get_mut(channel) else {
+            return;
+        };
+        let lost = |cap| previous.can(cap, Some(channel)) && !current.can(cap, Some(channel));
+        if lost(Text) || lost(AttachFiles) || lost(Subscribe) {
+            scope.message.cancel();
+            scope.message = scope.channel.child_token();
+        }
+        if lost(ReadMessages) {
+            scope.message_read.cancel();
+            scope.message_read = scope.channel.child_token();
+        }
+        if lost(Upload) {
+            scope.upload.cancel();
+            scope.upload = scope.channel.child_token();
+        }
+        if lost(Download) {
+            scope.download.cancel();
+            scope.download = scope.channel.child_token();
+        }
+        if lost(ListFiles) {
+            scope.list.cancel();
+            scope.list = scope.channel.child_token();
+        }
     }
     async fn stop_voice(&self) {
         // Invalidate queued media and pending handshakes before joining their owner.
@@ -494,18 +584,23 @@ impl App {
         }
         let hub = self.hub.lock().await;
         let session = checked_file_session(&hub, token, channel, direction)?;
-        let scope = session.files.read().unwrap();
         let uid = session.member.read().unwrap().uid.clone();
-        let cancel = match direction {
-            Some(Direction::Upload) => &scope.upload,
-            Some(Direction::Attach) => &scope.message,
-            Some(Direction::MessageRead) => &scope.message_read,
-            Some(Direction::Rename) => &scope.channel,
-            Some(Direction::Download) => &scope.download,
-            Some(Direction::Delete) => &scope.channel,
-            None => &scope.channel,
-        }
-        .clone();
+        let cancel = match session.mode {
+            SessionMode::Legacy => file_scope_token(&session.files.read().unwrap(), direction),
+            SessionMode::V2 => {
+                let mut scopes = session.target_files.write().unwrap();
+                if scopes
+                    .get(channel)
+                    .is_none_or(|scope| scope.channel.is_cancelled())
+                {
+                    if let Some(stale) = scopes.remove(channel) {
+                        stale.channel.cancel();
+                    }
+                    scopes.insert(channel.to_owned(), FileScope::new(&session.cancel));
+                }
+                file_scope_token(scopes.get(channel).unwrap(), direction)
+            }
+        };
         let access = Access {
             token: token.to_owned(),
             channel: channel.to_owned(),
@@ -801,6 +896,9 @@ async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) -
                         let mut text = session.text.write().unwrap();
                         text.unlocked.retain(|id| !removed_ids.contains(id));
                     }
+                    for id in &removed_ids {
+                        session.revoke_target_files(id);
+                    }
                 }
             }
             if !deleted.attachments.is_empty() {
@@ -949,10 +1047,11 @@ fn receives_channel_event(hub: &Hub, session: &Session, channel: &str) -> bool {
         }
     }
 }
-/// Audience for channel-scoped FileDeleted: legacy current-channel sessions
-/// keep their old rule; v2 sessions receive it only while viewing a Text
-/// target and holding ListFiles (HTTP target auth for file operations itself
-/// remains a later stage). Voice location alone never subscribes a v2 session.
+/// Audience for channel-scoped FileDeleted, emitted from the target-channel
+/// HTTP delete path: legacy current-channel sessions keep their old rule; v2
+/// sessions receive it only while viewing that Text target and holding
+/// ListFiles (the stage-3 viewer rule). Voice location alone never subscribes
+/// a v2 session, so Voice channel-file deletions are not pushed to v2 clients.
 fn receives_file_event(hub: &Hub, session: &Session, channel: &str) -> bool {
     if session.cancel.is_cancelled() {
         return false;
@@ -1014,6 +1113,17 @@ fn require_text_view(session: &Session, channel: &str) -> Result<()> {
     }
     Ok(())
 }
+/// A v2 session currently occupying a protected Voice channel is already
+/// admitted there; it may read that channel's archive and files without a
+/// separate `unlocked` entry (D2 / §2.7).
+fn voice_member_exempt(hub: &Hub, session: &Session, channel: &str) -> bool {
+    session.mode == SessionMode::V2
+        && hub
+            .rooms
+            .iter()
+            .any(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Voice)
+        && session.member.read().unwrap().channel.as_deref() == Some(channel)
+}
 /// Validate a v2 channel-scope text send: target exists and is visible, is a
 /// Text channel, the session's live capabilities on that target, its unlock
 /// state and its current text view all must permit it.
@@ -1053,20 +1163,27 @@ fn authorize_attachment_send(hub: &Hub, session: &Session, channel: &str) -> Res
     require_text_unlocked(session, room, channel)?;
     require_text_view(session, channel)
 }
-/// Validate a v2 channel-scope history target. Stage 3 is strictly Text-only
-/// (old Voice read-only archive is not part of this stage). History has the
-/// same view context as text/attachment: live ViewChannel+Subscribe+
-/// ReadMessages, unlock when protected, and a current `text_view` of the
-/// target. The final recheck after the DB read uses this same function so a
-/// concurrent unview/switch/password change cannot leak a stale page.
+/// Validate a v2 channel-scope history target. Text keeps the stage-3 view
+/// context: live ViewChannel+Subscribe+ReadMessages, unlock when protected,
+/// and a current `text_view` of the target. A Voice target is the D2 read-only
+/// archive: live ViewChannel+ReadMessages plus unlock or current voice
+/// membership; it never requires `text_view` or realtime subscription. The
+/// final recheck after the DB read uses this same function so a concurrent
+/// unview/switch/password change/revocation cannot leak a stale page.
 fn authorize_text_history(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
     let access = session.access.read().unwrap().clone();
     let room = visible_text_room(hub, &access, channel)?;
-    if room.channel.kind != ChannelKind::Text {
-        bail!(HISTORY_VOICE_REJECTED);
-    }
     if !access.can(ReadMessages, Some(channel)) {
         bail!(TEXT_READ_PERMISSION_REJECTED);
+    }
+    if room.channel.kind == ChannelKind::Voice {
+        if room.channel.password_required
+            && !session.text_unlocked(channel)
+            && !voice_member_exempt(hub, session, channel)
+        {
+            bail!(TEXT_PASSWORD_REQUIRED);
+        }
+        return Ok(());
     }
     if !access.can(Subscribe, Some(channel)) {
         bail!(TEXT_VIEW_PERMISSION_REJECTED);
@@ -1238,6 +1355,64 @@ async fn load_history_page(
     };
     Ok((messages, next))
 }
+/// v2 HTTP file authorization is always evaluated against the explicit target
+/// channel, never the session's voice location or text view. Attachment upload
+/// additionally requires the current text view (the stage-3 text context);
+/// attachment reads and channel-file operations do not require `text_view`.
+fn authorize_v2_file_access(
+    hub: &Hub,
+    session: &Session,
+    channel: &str,
+    direction: Option<Direction>,
+) -> std::result::Result<(), files::Error> {
+    let access = session.access.read().unwrap().clone();
+    let Some(room) = hub.rooms.iter().find(|r| r.channel.id == channel) else {
+        return Err(files::denied());
+    };
+    if !access.can(ViewChannel, Some(channel)) {
+        return Err(files::denied());
+    }
+    if matches!(direction, Some(Direction::Attach)) && room.channel.kind != ChannelKind::Text {
+        return Err(files::Error::new(
+            StatusCode::CONFLICT,
+            ATTACHMENT_UPLOAD_VOICE_REJECTED,
+        ));
+    }
+    let allowed = match direction {
+        Some(Direction::Upload) => access.can(Upload, Some(channel)),
+        Some(Direction::Attach) => {
+            access.can(Text, Some(channel)) && access.can(AttachFiles, Some(channel))
+        }
+        Some(Direction::MessageRead) => access.can(ReadMessages, Some(channel)),
+        Some(Direction::Download) => access.can(Download, Some(channel)),
+        Some(Direction::Delete) => access.can(DeleteFiles, Some(channel)),
+        Some(Direction::Rename) => access.can(RenameFiles, Some(channel)),
+        None => access.can(ListFiles, Some(channel)),
+    };
+    if !allowed {
+        return Err(files::denied());
+    }
+    if matches!(direction, Some(Direction::Attach))
+        && (!access.can(Subscribe, Some(channel)) || !access.can(ReadMessages, Some(channel)))
+    {
+        return Err(files::denied());
+    }
+    if room.channel.password_required
+        && !session.text_unlocked(channel)
+        && !voice_member_exempt(hub, session, channel)
+    {
+        return Err(files::Error::new(
+            StatusCode::FORBIDDEN,
+            TEXT_PASSWORD_REQUIRED,
+        ));
+    }
+    if matches!(direction, Some(Direction::Attach))
+        && session.text_view().as_deref() != Some(channel)
+    {
+        return Err(files::denied());
+    }
+    Ok(())
+}
 fn checked_file_session<'a>(
     hub: &'a Hub,
     token: &str,
@@ -1249,12 +1424,14 @@ fn checked_file_session<'a>(
         .values()
         .find(|session| session.token == token && !session.cancel.is_cancelled())
         .ok_or_else(files::unauthorized)?;
+    if session.mode == SessionMode::V2 {
+        authorize_v2_file_access(hub, session, channel, direction)?;
+        return Ok(session);
+    }
     let own = session.member.read().unwrap();
-    // Stage 3 deliberately leaves HTTP file authorization unchanged: v2
-    // sessions that have a voice location still use the legacy current-channel
-    // file path, and v2 without a voice location has no current channel and is
-    // denied until stage 4 adds target-based file auth. A text_view does not
-    // grant HTTP file access in this stage.
+    // Legacy HTTP behavior is intentionally unchanged: the path channel must
+    // equal the session's single current channel and the old direction-specific
+    // capability applies. It has no v2 target unlock or target file scopes.
     let Some(own_channel) = own.channel.as_deref() else {
         return Err(files::denied());
     };
@@ -1385,6 +1562,7 @@ async fn refresh_access(app: &Arc<App>, hub: &mut Hub) -> Result<()> {
         }
         let own = target.member.read().unwrap().clone();
         let access = app.store.access(own.uid.clone()).await?;
+        let previous_access = target.access.read().unwrap().clone();
         let permissions = match (target.mode, own.channel.as_deref()) {
             (SessionMode::Legacy, Some(channel)) => {
                 let p = access.permissions(channel);
@@ -1436,26 +1614,29 @@ async fn refresh_access(app: &Arc<App>, hub: &mut Hub) -> Result<()> {
             target.send.store(false, Ordering::Release);
             target.stop_voice().await;
         }
-        if let Some(channel) = own.channel.as_deref() {
-            let old = target.access.read().unwrap();
-            let mut scope = target.files.write().unwrap();
-            if (own.permissions.text && !permissions.text)
-                || (own.permissions.attach_files && !permissions.attach_files)
-            {
-                scope.message.cancel();
-                scope.message = scope.channel.child_token();
-            }
-            if own.permissions.upload && !permissions.upload {
-                scope.upload.cancel();
-                scope.upload = scope.channel.child_token();
-            }
-            if own.permissions.download && !permissions.download {
-                scope.download.cancel();
-                scope.download = scope.channel.child_token();
-            }
-            if old.can(ReadMessages, Some(channel)) && !access.can(ReadMessages, Some(channel)) {
-                scope.message_read.cancel();
-                scope.message_read = scope.channel.child_token();
+        if target.mode == SessionMode::Legacy {
+            if let Some(channel) = own.channel.as_deref() {
+                let mut scope = target.files.write().unwrap();
+                if (own.permissions.text && !permissions.text)
+                    || (own.permissions.attach_files && !permissions.attach_files)
+                {
+                    scope.message.cancel();
+                    scope.message = scope.channel.child_token();
+                }
+                if own.permissions.upload && !permissions.upload {
+                    scope.upload.cancel();
+                    scope.upload = scope.channel.child_token();
+                }
+                if own.permissions.download && !permissions.download {
+                    scope.download.cancel();
+                    scope.download = scope.channel.child_token();
+                }
+                if previous_access.can(ReadMessages, Some(channel))
+                    && !access.can(ReadMessages, Some(channel))
+                {
+                    scope.message_read.cancel();
+                    scope.message_read = scope.channel.child_token();
+                }
             }
         }
         match own.channel.as_deref() {
@@ -1479,6 +1660,39 @@ async fn refresh_access(app: &Arc<App>, hub: &mut Hub) -> Result<()> {
         let previous = std::mem::replace(&mut *target.access.write().unwrap(), access.clone());
         if let Some(message) = permission_notice(hub, &previous, &access) {
             target.emit(Event::Notice { message });
+        }
+        // v2 target scopes are per channel. Loss of ViewChannel, a deleted
+        // room, or a password that is no longer unlocked for a non-member
+        // cancels the whole target; otherwise only directions whose target
+        // capability was lost are rotated. Other targets and voice/text
+        // locations survive.
+        if target.mode == SessionMode::V2 {
+            let active_targets: Vec<String> = target
+                .target_files
+                .read()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            for channel in active_targets {
+                match hub.rooms.iter().find(|r| r.channel.id == channel) {
+                    None => target.revoke_target_files(&channel),
+                    Some(room) => {
+                        let invalid_password = room.channel.password_required
+                            && !target.text_unlocked(&channel)
+                            && !voice_member_exempt(hub, target, &channel);
+                        if !access.can(ViewChannel, Some(&channel)) || invalid_password {
+                            target.revoke_target_files(&channel);
+                        } else {
+                            target.cancel_lost_target_directions(
+                                &channel,
+                                &previous_access,
+                                &access,
+                            );
+                        }
+                    }
+                }
+            }
         }
         // Losing ViewChannel/Subscribe/ReadMessages (or a protected channel's
         // unlock) stops the v2 text view immediately without disconnecting the
@@ -2369,13 +2583,29 @@ async fn admit(
         .as_ref()
         .map(|state| state.muted.clone())
         .unwrap_or_default();
+    // A verified Auth default voice is recorded as unlocked for later archive
+    // and channel-file reads after leaving. Inherited or fallback voice
+    // positions do not inherit an unlock unless they are the verified Auth
+    // target itself.
+    let mut initial_unlocked = HashSet::new();
+    if mode == SessionMode::V2 && channel_hash.is_some() {
+        if let (Some(auth_channel), Some(entered)) = (channel, member_channel.as_deref()) {
+            if auth_channel == entered {
+                initial_unlocked.insert(entered.to_owned());
+            }
+        }
+    }
     let (out, rx) = mpsc::channel(128);
     let cancel = app.shutdown.child_token();
     let session = Arc::new(Session {
         token: uuid::Uuid::new_v4().to_string(),
         mode,
-        text: RwLock::new(TextState::default()),
+        text: RwLock::new(TextState {
+            view: None,
+            unlocked: initial_unlocked,
+        }),
         files: RwLock::new(FileScope::new(&cancel)),
+        target_files: RwLock::new(HashMap::new()),
         access: RwLock::new(access),
         priority: Arc::new(AtomicBool::new(priority)),
         member: RwLock::new(Member {
@@ -2557,12 +2787,25 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             }
             session.stop_voice().await;
             session.priority.store(false, Ordering::Release);
-            {
+            if !v2 {
                 let mut scope = session.files.write().unwrap();
                 scope.channel.cancel();
                 *scope = FileScope::new(&session.cancel);
             }
-            let previous = session.member.write().unwrap().channel.replace(channel);
+            let previous = session
+                .member
+                .write()
+                .unwrap()
+                .channel
+                .replace(channel.clone());
+            if let Some(previous) = previous.as_deref() {
+                if v2 {
+                    session.revoke_target_files(previous);
+                }
+            }
+            if v2 && hash.is_some() {
+                session.text.write().unwrap().unlocked.insert(channel);
+            }
             if let Some(previous) = previous {
                 cleanup_empty_channel(app, &mut hub, previous).await;
             }
@@ -2656,6 +2899,15 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                 }
                 previous
             };
+            if let Some(previous) = previous.as_deref() {
+                if previous != channel {
+                    // Switching the text view ends attachment-upload
+                    // eligibility (it requires text_view == target), but the
+                    // plan keeps channel-file and download tickets for the old
+                    // target alive; only unview_text revokes the whole target.
+                    session.cancel_target_direction(previous, Direction::Attach);
+                }
+            }
             if let Some(previous) = previous {
                 if previous != channel && cleanup_empty_channel(app, &mut hub, previous).await {
                     notify(&hub);
@@ -2672,6 +2924,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             }
             let previous = session.text.write().unwrap().view.take();
             if let Some(previous) = previous {
+                session.revoke_target_files(&previous);
                 if cleanup_empty_channel(app, &mut hub, previous).await {
                     notify(&hub);
                 }
@@ -2911,15 +3164,10 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             };
             session.stop_voice().await;
             session.priority.store(false, Ordering::Release);
-            {
-                // Stage 2 keeps the legacy single-current-channel FileScope
-                // for v2 voice sessions (HTTP target auth is stage 4), so
-                // leaving the voice channel cancels in-flight current-channel
-                // transfers exactly like switching channels does.
-                let mut scope = session.files.write().unwrap();
-                scope.channel.cancel();
-                *scope = FileScope::new(&session.cancel);
-            }
+            // Leaving a voice target revokes only that target's HTTP uploads,
+            // downloads and tickets; text-target transfers and the password
+            // unlock (if any) remain intact.
+            session.revoke_target_files(&previous);
             session.member.write().unwrap().channel = None;
             cleanup_empty_channel(app, &mut hub, previous).await;
             refresh_access(app, &mut hub).await?;
@@ -3136,25 +3384,31 @@ async fn apply_management(
             hub.rooms = rooms;
             let mut cleared_text_view = false;
             if let (Some(id), Some(is_set)) = (changed.as_deref(), password_change) {
-                if changed_kind == ChannelKind::Text {
-                    for target in hub.sessions.values() {
-                        if target.mode != SessionMode::V2 {
-                            continue;
-                        }
-                        if is_set {
+                for target in hub.sessions.values() {
+                    if target.mode != SessionMode::V2 {
+                        continue;
+                    }
+                    // Any password change (Set or Clear) invalidates the
+                    // target's in-flight HTTP transfers/tickets for every v2
+                    // session; a later request can create a fresh scope.
+                    target.revoke_target_files(id);
+                    if is_set {
+                        if changed_kind == ChannelKind::Text {
                             if target.force_clear_text_view(id, TEXT_VIEW_CLEARED_PASSWORD, true) {
                                 cleared_text_view = true;
                             }
                         } else {
                             target.remove_text_unlock(id);
                         }
+                    } else {
+                        target.remove_text_unlock(id);
                     }
-                    // A temporary Text channel whose last viewer was just
-                    // kicked to unviewed follows the normal empty-channel
-                    // cleanup rule (legacy current occupants still count).
-                    if cleared_text_view {
-                        cleanup_empty_channel(app, &mut hub, id.to_owned()).await;
-                    }
+                }
+                // A temporary Text channel whose last viewer was just kicked
+                // to unviewed follows the normal empty-channel cleanup rule
+                // (legacy current occupants still count).
+                if changed_kind == ChannelKind::Text && cleared_text_view {
+                    cleanup_empty_channel(app, &mut hub, id.to_owned()).await;
                 }
             }
             refresh_access(app, &mut hub).await?;
@@ -3267,22 +3521,25 @@ async fn apply_management(
                 room.channel.kind
             };
             let mut cleared_text_view = false;
-            if room_kind == ChannelKind::Text {
-                for target in hub.sessions.values() {
-                    if target.mode != SessionMode::V2 {
-                        continue;
-                    }
-                    if required {
+            for target in hub.sessions.values() {
+                if target.mode != SessionMode::V2 {
+                    continue;
+                }
+                target.revoke_target_files(&id);
+                if required {
+                    if room_kind == ChannelKind::Text {
                         if target.force_clear_text_view(&id, TEXT_VIEW_CLEARED_PASSWORD, true) {
                             cleared_text_view = true;
                         }
                     } else {
                         target.remove_text_unlock(&id);
                     }
+                } else {
+                    target.remove_text_unlock(&id);
                 }
-                if cleared_text_view {
-                    cleanup_empty_channel(app, &mut hub, id.clone()).await;
-                }
+            }
+            if room_kind == ChannelKind::Text && cleared_text_view {
+                cleanup_empty_channel(app, &mut hub, id.clone()).await;
             }
             notify(&hub);
         }
@@ -3314,7 +3571,19 @@ async fn apply_management(
                         let uid = target.member.read().unwrap().uid.clone();
                         let access = app.store.access(uid).await?;
                         let default_voice = app.store.default_voice_channel().await?;
-                        default_voice_candidate(&access, default_voice.as_deref())
+                        // Deletion migration does not ask the occupant for the
+                        // destination password. A protected default voice is
+                        // therefore only a valid fallback when this session
+                        // already unlocked it; otherwise stay voice-less so
+                        // current-member archive/file exemption is not granted
+                        // without a verified password.
+                        default_voice_candidate(&access, default_voice.as_deref()).filter(|voice| {
+                            hub.rooms.iter().any(|room| {
+                                room.channel.id == *voice
+                                    && (!room.channel.password_required
+                                        || target.text_unlocked(voice))
+                            })
+                        })
                     }
                 };
                 targets.push((target, destination));
@@ -3348,17 +3617,18 @@ async fn apply_management(
                         .collect(),
                 )
                 .await?;
-            // A deleted text channel can no longer be viewed (or unlocked)
-            // anywhere. v2 sessions only lose their text view/unlock and are
-            // never treated as voice occupants of a text channel.
+            // A deleted channel can no longer be viewed, unlocked, or used as
+            // an HTTP file target anywhere. v2 loses its view/unlock (when
+            // applicable) and all target uploads/downloads/tickets.
             for target in hub.sessions.values() {
                 if target.mode == SessionMode::V2 {
                     target.force_clear_text_view(&id, TEXT_VIEW_CLEARED_DELETED, true);
+                    target.revoke_target_files(&id);
                 }
             }
             for (target, destination) in &targets {
                 target.stop_voice().await;
-                {
+                if target.mode == SessionMode::Legacy {
                     let mut scope = target.files.write().unwrap();
                     scope.channel.cancel();
                     *scope = FileScope::new(&target.cancel);
@@ -3606,10 +3876,16 @@ async fn remove_voice_member(
         .check_remove_member_to(actor, uid, &previous, destination.as_deref())
         .await?;
     target.stop_voice().await;
-    {
-        let mut scope = target.files.write().unwrap();
-        scope.channel.cancel();
-        *scope = FileScope::new(&target.cancel);
+    target.revoke_target_files(&previous);
+    if let Some(channel) = destination.as_deref() {
+        if matches!(verified_hash.as_ref(), Some(Some(_))) {
+            target
+                .text
+                .write()
+                .unwrap()
+                .unlocked
+                .insert(channel.to_owned());
+        }
     }
     let returned = destination.is_some();
     target.member.write().unwrap().channel = destination;

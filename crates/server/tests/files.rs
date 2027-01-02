@@ -2116,6 +2116,184 @@ async fn large_uploads_use_the_configured_limit_over_real_http() {
 }
 
 #[tokio::test]
+async fn legacy_raw_http_frames_keep_current_channel_auth_and_join_cancellation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut f = Fixture::new().await;
+    assert_eq!(
+        f.group_rights(
+            &f.uid,
+            json!({
+                "speak": true,
+                "text": true,
+                "attach_files": true,
+                "upload": true,
+                "download": true,
+                "delete_files": true
+            })
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let authority = f
+        .url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let raw = |request: String| {
+        let authority = authority.clone();
+        async move {
+            let mut socket = tokio::net::TcpStream::connect(&authority).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut response))
+                .await;
+            String::from_utf8_lossy(&response).into_owned()
+        }
+    };
+    let split_body = |response: &str| -> Value {
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("raw HTTP response had no body: {response}"));
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("raw JSON body: {body}"))
+    };
+
+    // Legacy still requires the path channel to equal its single current
+    // channel and keeps the old 403 message; no token is still 401.
+    let no_token = raw(format!(
+        "GET /api/ycall/files/lobby-voice HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(no_token.starts_with("HTTP/1.1 401"), "{no_token}");
+    let other = raw(format!(
+        "GET /api/ycall/files/lobby-text HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        f.token
+    ))
+    .await;
+    assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+    assert!(
+        other.contains("没有此频道的文件操作权限，或连接已改变"),
+        "{other}"
+    );
+
+    // Raw channel-file upload, attachment upload (legacy may still write
+    // Voice), ticket and download keep their old behavior.
+    let upload = raw(format!(
+        "PUT /api/ycall/files/lobby-voice/raw.txt HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        f.token
+    ))
+    .await;
+    assert!(upload.starts_with("HTTP/1.1 200"), "{upload}");
+    let uploaded = split_body(&upload);
+    let id = uploaded["id"].as_str().expect("raw upload id").to_owned();
+    let attachment = raw(format!(
+        "PUT /api/ycall/attachments/lobby-voice/raw.bin HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        f.token
+    ))
+    .await;
+    assert!(
+        attachment.starts_with("HTTP/1.1 200"),
+        "legacy Voice attachment upload regressed: {attachment}"
+    );
+    let ticket = raw(format!(
+        "POST /api/ycall/files/lobby-voice/{id}/ticket HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        f.token
+    ))
+    .await;
+    assert!(ticket.starts_with("HTTP/1.1 200"), "{ticket}");
+    let ticket_body = split_body(&ticket);
+    let path = ticket_body["path"].as_str().expect("raw ticket path");
+    let download = raw(format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(download.starts_with("HTTP/1.1 200"), "{download}");
+    assert!(download.ends_with("hello"), "{download}");
+    assert!(
+        download
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{download}"
+    );
+
+    // Legacy Join still cancels an in-flight raw upload on the old channel;
+    // after the join the old target is 403 and the new current channel is 200.
+    assert_eq!(
+        f.admin(json!({"type":"channel","id":null,"name":"second"}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let second = f
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|channel| channel.id != "lobby-voice")
+        .unwrap()
+        .id;
+    let mut partial = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    partial
+        .write_all(
+            format!(
+                "PUT /api/ycall/files/lobby-voice/pending.txt HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: 1024\r\n\r\npartial",
+                f.token
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    f.wait_pending(1).await;
+    f.socket
+        .send(Message::Text(
+            json!({"type":"join","request":"raw-join","channel":second})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        if let Event::Result { request, ok, .. } = event(&mut f.socket).await {
+            if request == "raw-join" {
+                assert!(ok);
+                break;
+            }
+        }
+    }
+    let mut partial_response = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        partial.read_to_end(&mut partial_response),
+    )
+    .await;
+    let partial_response = String::from_utf8_lossy(&partial_response).into_owned();
+    assert!(
+        partial_response.starts_with("HTTP/1.1 403"),
+        "legacy Join did not cancel raw upload: {partial_response}"
+    );
+    f.wait_pending(0).await;
+    let old_channel = raw(format!(
+        "GET /api/ycall/files/lobby-voice HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        f.token
+    ))
+    .await;
+    assert!(old_channel.starts_with("HTTP/1.1 403"), "{old_channel}");
+    let new_channel = raw(format!(
+        "GET /api/ycall/files/{second} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        f.token
+    ))
+    .await;
+    assert!(new_channel.starts_with("HTTP/1.1 200"), "{new_channel}");
+
+    f.close().await;
+}
+
+#[tokio::test]
 async fn folders_enforce_permissions_paths_namespace_and_empty_deletion() {
     let f = Fixture::new().await;
     async fn create(f: &Fixture, directory: &str, name: &str) -> Response {
