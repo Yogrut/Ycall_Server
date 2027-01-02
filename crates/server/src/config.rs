@@ -19,6 +19,41 @@ const MIN_CONTROL_TIMEOUT_MS: u64 = 100;
 const MAX_CONTROL_TIMEOUT_MS: u64 = 600_000;
 const MIN_STATS_INTERVAL_MS: u64 = 10;
 const MAX_STATS_INTERVAL_MS: u64 = 3_600_000;
+
+/// Runtime policy for clients that authenticate without opting into the v2
+/// channel model. `allow` keeps the legacy compatibility path; `deny` rejects
+/// such Auth attempts with an explicit upgrade prompt. This is a deployment
+/// switch only and is never written to the database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegacyClients {
+    #[default]
+    Allow,
+    Deny,
+}
+impl LegacyClients {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+pub const LEGACY_CLIENTS_ENV: &str = "YCALL_LEGACY_CLIENTS";
+
+/// Parse the `YCALL_LEGACY_CLIENTS` value. Missing means `allow` (the v19
+/// transition default); `allow` and `deny` are accepted case-insensitively
+/// with surrounding whitespace ignored. Anything else fails startup.
+pub fn legacy_clients_from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<LegacyClients> {
+    let Some(raw) = get(LEGACY_CLIENTS_ENV) else {
+        return Ok(LegacyClients::Allow);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => Ok(LegacyClients::Allow),
+        "deny" => Ok(LegacyClients::Deny),
+        _ => bail!("{LEGACY_CLIENTS_ENV} 需为 allow 或 deny（当前 {raw:?}）"),
+    }
+}
+
 pub struct Config {
     pub bind: SocketAddr,
     /// Optional legacy loopback plaintext listener. Default: disabled.
@@ -33,6 +68,8 @@ pub struct Config {
     pub media_port: u16,
     /// Read timeout for an authenticated control WebSocket (default 30 s).
     pub control_timeout: Duration,
+    /// Whether clients without a v2 channel-model opt-in may still log in.
+    pub legacy_clients: LegacyClients,
 }
 impl Config {
     pub fn load() -> Result<Self> {
@@ -67,6 +104,13 @@ impl Config {
             "YCALL_HEALTH_BIND",
             std::env::var("YCALL_HEALTH_BIND").ok().as_deref(),
         )?;
+        let legacy_clients = match std::env::var(LEGACY_CLIENTS_ENV) {
+            Ok(_) => legacy_clients_from_lookup(|key| std::env::var(key).ok())?,
+            Err(std::env::VarError::NotPresent) => LegacyClients::Allow,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("{LEGACY_CLIENTS_ENV} 不是有效的 UTF-8")
+            }
+        };
         Ok(Self {
             bind: value("YCALL_BIND", &default_bind()).parse()?,
             plaintext_bind,
@@ -82,6 +126,7 @@ impl Config {
                 .transpose()?,
             media_port,
             control_timeout,
+            legacy_clients,
         })
     }
 }
@@ -316,5 +361,36 @@ mod tests {
             );
         }
         assert!(optional_loopback_bind("YCALL_HEALTH_BIND", Some("not-an-address")).is_err());
+    }
+
+    #[test]
+    fn legacy_clients_switch_defaults_to_allow_and_rejects_unknown_values() {
+        assert_eq!(
+            legacy_clients_from_lookup(|_| None).unwrap(),
+            LegacyClients::Allow
+        );
+        for raw in ["allow", "ALLOW", " allow "] {
+            assert_eq!(
+                legacy_clients_from_lookup(|_| Some(raw.into())).unwrap(),
+                LegacyClients::Allow,
+                "{raw:?}"
+            );
+        }
+        for raw in ["deny", "DENY", " deny "] {
+            assert_eq!(
+                legacy_clients_from_lookup(|_| Some(raw.into())).unwrap(),
+                LegacyClients::Deny,
+                "{raw:?}"
+            );
+        }
+        for raw in ["", " ", "true", "false", "1", "0", "denied"] {
+            let error = legacy_clients_from_lookup(|_| Some(raw.into())).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("YCALL_LEGACY_CLIENTS"), "{message}");
+            assert!(
+                message.contains("allow") && message.contains("deny"),
+                "{message}"
+            );
+        }
     }
 }

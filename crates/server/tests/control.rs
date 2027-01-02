@@ -1102,6 +1102,7 @@ async fn websocket_control_frames_preserve_authentication() {
                 nickname: "heartbeat-test".into(),
                 password: String::new(),
                 reconnect: false,
+                channel_model: None,
             })
             .unwrap()
             .into(),
@@ -1900,6 +1901,7 @@ async fn login_credentials(
             nickname: "同名用户".into(),
             password: password.into(),
             reconnect: false,
+            channel_model: None,
         })
         .unwrap()
         .into(),
@@ -1944,6 +1946,7 @@ async fn login_takeover(
             nickname: nickname.into(),
             password: password.into(),
             reconnect: true,
+            channel_model: None,
         })
         .unwrap()
         .into(),
@@ -1973,6 +1976,7 @@ async fn start_with(
         media_public: None,
         media_port: 0,
         control_timeout,
+        legacy_clients: Default::default(),
     };
     let app = App::new(config, store).await.unwrap();
     let url = format!("ws://{}/api/ycall/ws", listener.local_addr().unwrap());
@@ -3473,8 +3477,9 @@ async fn default_text_only_database_still_admits_into_the_legacy_text_target() {
             .iter()
             .find(|member| member.uid == uid)
             .unwrap()
-            .channel,
-        "lobby-text"
+            .channel
+            .as_deref(),
+        Some("lobby-text")
     );
     member.close(None).await.unwrap();
     app.drain().await.unwrap();
@@ -4019,8 +4024,9 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
             .iter()
             .find(|m| m.uid == uid)
             .unwrap()
-            .channel,
-        landing.id
+            .channel
+            .as_deref(),
+        Some(landing.id.as_str())
     );
     let denied_command = serde_json::from_value(config(
         Some("lobby-voice"),
@@ -4107,8 +4113,9 @@ async fn default_channel_controls_new_admission_is_atomic_and_survives_restart()
             .iter()
             .find(|m| m.uid == uid)
             .unwrap()
-            .channel,
-        landing.id
+            .channel
+            .as_deref(),
+        Some(landing.id.as_str())
     );
     member.close(None).await.unwrap();
     app.drain().await.unwrap();
@@ -4232,11 +4239,11 @@ async fn channel_kick_is_scoped_preserves_connection_and_checks_default_password
         )
         .await
     );
-    let Event::Snapshot { snapshot } = until(&mut target, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().any(|m| m.uid == uid && m.channel == "lobby-voice"))).await else { unreachable!() };
+    let Event::Snapshot { snapshot } = until(&mut target, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().any(|m| m.uid == uid && m.channel.as_deref() == Some("lobby-voice")))).await else { unreachable!() };
     assert!(snapshot
         .members
         .iter()
-        .any(|m| m.uid == uid && m.channel == "lobby-voice"));
+        .any(|m| m.uid == uid && m.channel.as_deref() == Some("lobby-voice")));
     assert!(
         command(
             &mut target,
@@ -4432,7 +4439,7 @@ async fn groups_scope_live_revocation_and_protected_admin_survive_hostile_comman
         .await
         .0
     );
-    let Event::Snapshot{snapshot}=until(&mut user,|e|matches!(e,Event::Snapshot{snapshot} if snapshot.members.iter().any(|m|m.uid==admin_uid && m.channel==a))).await else{unreachable!()};
+    let Event::Snapshot{snapshot}=until(&mut user,|e|matches!(e,Event::Snapshot{snapshot} if snapshot.members.iter().any(|m|m.uid==admin_uid && m.channel.as_deref()==Some(a.as_str())))).await else{unreachable!()};
     assert_eq!(snapshot.members.len(), 2);
     assert!(
         manage(
@@ -4476,7 +4483,7 @@ async fn groups_scope_live_revocation_and_protected_admin_survive_hostile_comman
     assert!(!snapshot
         .members
         .iter()
-        .any(|m| m.uid == admin_uid && m.channel == a));
+        .any(|m| m.uid == admin_uid && m.channel.as_deref() == Some(a.as_str())));
     assert!(
         command(
             &mut user,
@@ -4665,7 +4672,7 @@ async fn occupied_channel_deletion_returns_members_to_default_with_reason_and_pr
         .await
         .0
     );
-    assert!(matches!(until(&mut member, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().all(|m| m.channel == "lobby-voice"))).await, Event::Snapshot { .. }));
+    assert!(matches!(until(&mut member, |e| matches!(e, Event::Snapshot { snapshot } if snapshot.members.iter().all(|m| m.channel.as_deref() == Some("lobby-voice")))).await, Event::Snapshot { .. }));
     assert!(matches!(until(&mut member, |e| matches!(e, Event::Notice { message } if message == "所在频道已删除，已返回默认频道")).await, Event::Notice { .. }));
     for socket in [&mut admin, &mut member] {
         assert!(
@@ -5208,7 +5215,10 @@ async fn reconnect_takeover_inherits_channel_slot_runtime_and_notifies_once() {
         .find(|member| member.uid == member_uid)
         .expect("member in baseline")
         .clone();
-    assert_eq!(baseline_member.channel, channel.id);
+    assert_eq!(
+        baseline_member.channel.as_deref(),
+        Some(channel.id.as_str())
+    );
     assert_eq!(baseline_member.slot, old_member.slot);
     assert_eq!(baseline_member.nickname, old_member.nickname);
     assert!(baseline_member.priority);
@@ -5251,7 +5261,11 @@ async fn reconnect_takeover_inherits_channel_slot_runtime_and_notifies_once() {
         .expect("member in takeover welcome")
         .clone();
     assert_eq!(inherited.slot, baseline_member.slot, "slot is inherited");
-    assert_eq!(inherited.channel, channel.id, "old channel is inherited");
+    assert_eq!(
+        inherited.channel.as_deref(),
+        Some(channel.id.as_str()),
+        "old channel is inherited"
+    );
     assert_eq!(
         inherited.nickname, baseline_member.nickname,
         "old nickname is inherited, not replaced by the Auth nickname"
@@ -5330,7 +5344,10 @@ async fn reconnect_takeover_inherits_channel_slot_runtime_and_notifies_once() {
         .find(|member| member.uid == member_uid)
         .expect("member in observer snapshot");
     assert_eq!(observed_member.slot, baseline_member.slot);
-    assert_eq!(observed_member.channel, channel.id);
+    assert_eq!(
+        observed_member.channel.as_deref(),
+        Some(channel.id.as_str())
+    );
 
     // Old cleanup runs after the replacement is in the map: it must see
     // Arc::ptr_eq false and leave the new session and snapshot alone.

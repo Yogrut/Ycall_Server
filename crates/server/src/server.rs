@@ -1,6 +1,6 @@
 use crate::permissions::{AccessState, Capability::*};
 use crate::{
-    config::Config,
+    config::{Config, LegacyClients},
     files::{self, Access, Direction, FileKind, FileLocation, Files},
     hardening::{
         error_category, Quota, QuotaReservation, TokenBuckets, TransferGuard, TransferLimiter,
@@ -10,8 +10,8 @@ use crate::{
     media::{OpusPacket, MAX_PACKET_AGE, TRACKS},
     protocol::{
         Channel, ChannelKind, ChannelPasswordChange, ChatSettings, Command, Event, FileEntry,
-        HardeningSettings, ManagementCommand, Member, ServerConfig, ServerInfo, ServerSettings,
-        Snapshot, StorageUsage, TextScope, VERSION,
+        HardeningSettings, ManagementCommand, Member, Permissions, ServerConfig, ServerInfo,
+        ServerSettings, Snapshot, StorageUsage, TextScope, CHANNEL_MODEL_V2, VERSION,
     },
     store::{AdminActor, Busy, Rejected, Store},
 };
@@ -71,6 +71,8 @@ struct Hub {
 }
 struct Session {
     token: String,
+    /// Negotiated once during Auth and fixed for the lifetime of this session.
+    mode: SessionMode,
     files: RwLock<FileScope>,
     access: RwLock<AccessState>,
     priority: Arc<AtomicBool>,
@@ -95,7 +97,8 @@ struct Session {
 struct TakeoverState {
     conn_id: u64,
     nickname: String,
-    channel: String,
+    /// Nullable voice position (v2) or the legacy current channel.
+    channel: Option<String>,
     slot: u16,
     priority: bool,
     send: bool,
@@ -127,7 +130,29 @@ struct PendingCommand {
     command: Command,
     voice_cancel: CancellationToken,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionMode {
+    Legacy,
+    V2,
+}
+impl SessionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::V2 => "v2",
+        }
+    }
+}
 const MESSAGE_RATE_REJECTED: &str = "发送过于频繁，请稍后再试";
+const LEGACY_MODEL_REJECTED: &str = "此连接使用旧版频道模型，请升级客户端后重新连接";
+const LEGACY_CLIENTS_DENIED: &str = "客户端版本过旧，请升级后连接";
+const UNSUPPORTED_CHANNEL_MODEL: &str = "不支持的频道模型版本";
+const TEXT_CHANNEL_JOIN_REJECTED: &str = "文字频道不能加入，请查看该频道";
+const NO_VOICE_REJECTED: &str = "当前未加入语音频道，请先加入语音频道";
+/// v2 text-channel commands are added in stage 3. Until then the legacy
+/// channel-scoped text shapes are rejected for v2 sessions instead of being
+/// silently interpreted against the voice channel.
+const V2_TEXT_UNAVAILABLE: &str = "新版频道模型尚未启用文字频道操作";
 pub struct App {
     pub config: Config,
     pub store: Store,
@@ -541,11 +566,10 @@ impl App {
     }
     pub(crate) async fn file_deleted(&self, channel: &str, id: String) {
         let hub = self.hub.lock().await;
-        for session in hub
-            .sessions
-            .values()
-            .filter(|s| s.member.read().unwrap().channel == channel && s.can(ListFiles, channel))
-        {
+        for session in hub.sessions.values().filter(|s| {
+            s.member.read().unwrap().channel.as_deref() == Some(channel)
+                && s.can(ListFiles, channel)
+        }) {
             session.emit(Event::FileDeleted {
                 channel: channel.to_owned(),
                 file: id.clone(),
@@ -685,7 +709,7 @@ async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) {
     if hub
         .sessions
         .values()
-        .any(|s| s.member.read().unwrap().channel == channel)
+        .any(|s| s.member.read().unwrap().channel.as_deref() == Some(channel.as_str()))
     {
         return;
     }
@@ -712,6 +736,44 @@ async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) {
         Err(error) => tracing::error!(%error,"temporary channel cleanup failed"),
     }
 }
+/// Remove a finished session from the hub and release any channel it alone
+/// occupied. This also runs for a session replaced by S2 takeover: the
+/// replacement already owns the map entry, so only a location it did not
+/// inherit is considered. If the replacement has disconnected before this old
+/// task runs, nothing holds the old channel either and an empty temporary
+/// channel must still be cleaned up.
+async fn finish_session_cleanup(
+    app: &Arc<App>,
+    hub: &mut Hub,
+    uid: &str,
+    session: &Arc<Session>,
+    old_channel: Option<String>,
+) {
+    let still_current = hub
+        .sessions
+        .get(uid)
+        .is_some_and(|current| Arc::ptr_eq(current, session));
+    if still_current {
+        hub.sessions.remove(uid);
+        // A v2 session without a voice location never appeared in other
+        // viewers' member lists, so removing it needs no cleanup or refresh.
+        if let Some(old_channel) = old_channel {
+            cleanup_empty_channel(app, hub, old_channel).await;
+            notify(hub);
+        }
+        return;
+    }
+    let old_channel_released = hub
+        .sessions
+        .get(uid)
+        .is_none_or(|current| current.member.read().unwrap().channel != old_channel);
+    if old_channel_released {
+        if let Some(old_channel) = old_channel {
+            cleanup_empty_channel(app, hub, old_channel).await;
+            notify(hub);
+        }
+    }
+}
 fn checked_file_session<'a>(
     hub: &'a Hub,
     token: &str,
@@ -724,18 +786,24 @@ fn checked_file_session<'a>(
         .find(|session| session.token == token && !session.cancel.is_cancelled())
         .ok_or_else(files::unauthorized)?;
     let own = session.member.read().unwrap();
-    let allowed = match direction {
-        Some(Direction::Upload) => session.can(Upload, &own.channel),
-        Some(Direction::Attach) => {
-            session.can(Text, &own.channel) && session.can(AttachFiles, &own.channel)
-        }
-        Some(Direction::MessageRead) => session.can(ReadMessages, &own.channel),
-        Some(Direction::Download) => session.can(Download, &own.channel),
-        Some(Direction::Delete) => session.can(DeleteFiles, &own.channel),
-        Some(Direction::Rename) => session.can(RenameFiles, &own.channel),
-        None => session.can(ListFiles, &own.channel),
+    // Stage 2 keeps the legacy current-channel file authorization for v2
+    // sessions that have a voice location; v2 without a voice location has no
+    // current channel and is denied until stage 4 adds target-based file auth.
+    let Some(own_channel) = own.channel.as_deref() else {
+        return Err(files::denied());
     };
-    if own.channel != channel || !allowed {
+    let allowed = match direction {
+        Some(Direction::Upload) => session.can(Upload, own_channel),
+        Some(Direction::Attach) => {
+            session.can(Text, own_channel) && session.can(AttachFiles, own_channel)
+        }
+        Some(Direction::MessageRead) => session.can(ReadMessages, own_channel),
+        Some(Direction::Download) => session.can(Download, own_channel),
+        Some(Direction::Delete) => session.can(DeleteFiles, own_channel),
+        Some(Direction::Rename) => session.can(RenameFiles, own_channel),
+        None => session.can(ListFiles, own_channel),
+    };
+    if own_channel != channel || !allowed {
         return Err(files::denied());
     }
     Ok(session)
@@ -743,15 +811,32 @@ fn checked_file_session<'a>(
 fn snapshot(hub: &Hub, viewer: &Session) -> Snapshot {
     let access = viewer.access.read().unwrap().clone();
     let own = viewer.member.read().unwrap().uid.clone();
+    let viewer_is_v2 = viewer.mode == SessionMode::V2;
     let mut members: Vec<Member> = hub
         .sessions
         .values()
         .filter(|s| !s.cancel.is_cancelled())
         .filter(|s| {
             let m = s.member.read().unwrap();
-            m.uid == own
-                || (access.can(ViewChannel, Some(&m.channel))
-                    && access.can(Subscribe, Some(&m.channel)))
+            if m.uid == own {
+                return true;
+            }
+            // Legacy snapshots never contain a null channel: v2 sessions with
+            // no voice location are simply absent from the member list.
+            let Some(channel) = m.channel.as_deref() else {
+                return false;
+            };
+            // v2 viewers only see voice occupants (plus themselves): legacy
+            // sessions sitting in a text channel are not voice members.
+            if viewer_is_v2
+                && !hub
+                    .rooms
+                    .iter()
+                    .any(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Voice)
+            {
+                return false;
+            }
+            access.can(ViewChannel, Some(channel)) && access.can(Subscribe, Some(channel))
         })
         .map(|s| {
             let mut member = s.member.read().unwrap().clone();
@@ -845,55 +930,96 @@ async fn refresh_access(app: &App, hub: &Hub) -> Result<()> {
         }
         let own = target.member.read().unwrap().clone();
         let access = app.store.access(own.uid.clone()).await?;
-        let p = access.permissions(&own.channel);
-        if !access.can(ViewChannel, Some(&own.channel))
-            || (hub
-                .rooms
-                .iter()
-                .any(|r| r.channel.id == own.channel && r.channel.kind == ChannelKind::Voice)
-                && !access.can(JoinVoice, Some(&own.channel)))
-        {
-            target.end("频道访问权限已撤销，已断开服务器");
-            target.stop_voice().await;
-            continue;
-        }
-        if target.speak.swap(p.speak, Ordering::AcqRel) && !p.speak {
+        let permissions = match (target.mode, own.channel.as_deref()) {
+            (SessionMode::Legacy, Some(channel)) => {
+                let p = access.permissions(channel);
+                let voice = hub
+                    .rooms
+                    .iter()
+                    .any(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Voice);
+                if !access.can(ViewChannel, Some(channel))
+                    || (voice && !access.can(JoinVoice, Some(channel)))
+                {
+                    target.end("频道访问权限已撤销，已断开服务器");
+                    target.stop_voice().await;
+                    continue;
+                }
+                p
+            }
+            (SessionMode::V2, Some(channel)) => {
+                let p = access.permissions(channel);
+                // A v2 voice location is always a Voice channel. Losing either
+                // capability follows the existing disconnect rule for voice
+                // members; a stale/missing room also cannot remain current.
+                let voice = hub
+                    .rooms
+                    .iter()
+                    .any(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Voice);
+                if !voice
+                    || !access.can(ViewChannel, Some(channel))
+                    || !access.can(JoinVoice, Some(channel))
+                {
+                    target.end("频道访问权限已撤销，已断开服务器");
+                    target.stop_voice().await;
+                    continue;
+                }
+                p
+            }
+            // A v2 session with no voice location has no channel-scoped
+            // permission projection and must never be disconnected just
+            // because it cannot enter some channel.
+            (SessionMode::V2, None) => Permissions::none(),
+            // Legacy sessions always have a current channel. Never leave a
+            // stale location behind if that invariant is ever violated.
+            (SessionMode::Legacy, None) => {
+                target.end("频道访问权限已撤销，已断开服务器");
+                target.stop_voice().await;
+                continue;
+            }
+        };
+        if target.speak.swap(permissions.speak, Ordering::AcqRel) && !permissions.speak {
             target.send.store(false, Ordering::Release);
             target.stop_voice().await;
         }
-        {
+        if let Some(channel) = own.channel.as_deref() {
             let old = target.access.read().unwrap();
             let mut scope = target.files.write().unwrap();
-            if (own.permissions.text && !p.text)
-                || (own.permissions.attach_files && !p.attach_files)
+            if (own.permissions.text && !permissions.text)
+                || (own.permissions.attach_files && !permissions.attach_files)
             {
                 scope.message.cancel();
                 scope.message = scope.channel.child_token();
             }
-            if own.permissions.upload && !p.upload {
+            if own.permissions.upload && !permissions.upload {
                 scope.upload.cancel();
                 scope.upload = scope.channel.child_token();
             }
-            if own.permissions.download && !p.download {
+            if own.permissions.download && !permissions.download {
                 scope.download.cancel();
                 scope.download = scope.channel.child_token();
             }
-            if old.can(ReadMessages, Some(&own.channel))
-                && !access.can(ReadMessages, Some(&own.channel))
-            {
+            if old.can(ReadMessages, Some(channel)) && !access.can(ReadMessages, Some(channel)) {
                 scope.message_read.cancel();
                 scope.message_read = scope.channel.child_token();
             }
         }
-        if !access.can(UsePriority, Some(&own.channel))
-            && target.priority.swap(false, Ordering::AcqRel)
-        {
-            emit_priority(hub, &own.uid, &own.channel, false).await;
+        match own.channel.as_deref() {
+            Some(channel) => {
+                if !access.can(UsePriority, Some(channel))
+                    && target.priority.swap(false, Ordering::AcqRel)
+                {
+                    emit_priority(hub, &own.uid, channel, false).await;
+                }
+            }
+            None => {
+                // Nothing can hold priority without a voice location.
+                target.priority.store(false, Ordering::Release);
+            }
         }
         {
             let mut m = target.member.write().unwrap();
             m.admin = access.admin;
-            m.permissions = p;
+            m.permissions = permissions;
         }
         let previous = std::mem::replace(&mut *target.access.write().unwrap(), access.clone());
         if let Some(message) = permission_notice(hub, &previous, &access) {
@@ -966,7 +1092,7 @@ async fn emit_priority(hub: &Hub, uid: &str, channel: &str, enabled: bool) {
     for target in hub
         .sessions
         .values()
-        .filter(|s| s.member.read().unwrap().channel == channel)
+        .filter(|s| s.member.read().unwrap().channel.as_deref() == Some(channel))
     {
         if let Some(run) = target.voice.lock().await.as_ref() {
             target.emit(Event::Priority {
@@ -1187,11 +1313,17 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let nonce = STANDARD.encode(bytes);
+    // Existing Challenge fields keep their legacy meaning so old clients are
+    // unaffected: `channel_password_required` describes the legacy default
+    // login target (voice when configured, otherwise text). When a default
+    // voice exists, that is also the password a v2 client needs for Auth; a
+    // v2 client ignores it when no default voice exists.
     let default_channel = app.store.default_channel().await?;
     send(
         &mut socket,
         &Event::Challenge {
             version: VERSION,
+            channel_model: CHANNEL_MODEL_V2,
             server: app.server_id.clone(),
             nonce: nonce.clone(),
             password_required: app.store.password_hash().await?.is_some(),
@@ -1220,12 +1352,25 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             password,
             channel_password,
             reconnect,
+            channel_model,
         } = serde_json::from_str(&raw)?
         else {
             bail!("请先验证身份");
         };
         if version != VERSION {
             bail!("客户端协议版本不兼容");
+        }
+        // Channel model is negotiated independently of VERSION: no opt-in (or
+        // an explicit 0) keeps legacy semantics, 2 selects v2, anything else is
+        // rejected before identity verification. Legacy clients are only
+        // refused here when the deployment explicitly denies them.
+        let mode = match channel_model {
+            None | Some(0) => SessionMode::Legacy,
+            Some(CHANNEL_MODEL_V2) => SessionMode::V2,
+            Some(_) => bail!(UNSUPPORTED_CHANNEL_MODEL),
+        };
+        if mode == SessionMode::Legacy && app.config.legacy_clients == LegacyClients::Deny {
+            bail!(LEGACY_CLIENTS_DENIED);
         }
         // Bind proof to the address chosen by the client, never to an address
         // supplied by a challenge from another server.
@@ -1250,12 +1395,33 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             .authenticate_verified(public_key, password)
             .await?;
         drop(_permit);
-        let hash = check_channel_password(&app, &default_channel, channel_password).await?;
+        let (channel, hash) = match mode {
+            SessionMode::Legacy => {
+                let hash = check_channel_password(&app, &default_channel, channel_password).await?;
+                (Some(default_channel.clone()), hash)
+            }
+            SessionMode::V2 => {
+                // v2 auto-enters the default voice only when it exists and the
+                // user may enter it. If the candidate does not exist or is not
+                // permitted, login succeeds voice-less and ignores the channel
+                // password (there is no voice channel password to verify).
+                let default_voice = app.store.default_voice_channel().await?;
+                let access = app.store.access(identity.uid.clone()).await?;
+                match default_voice_candidate(&access, default_voice.as_deref()) {
+                    Some(voice) => {
+                        let hash = check_channel_password(&app, &voice, channel_password).await?;
+                        (Some(voice), hash)
+                    }
+                    None => (None, None),
+                }
+            }
+        };
         admit(
             &app,
             nickname,
             identity.uid,
-            &default_channel,
+            mode,
+            channel.as_deref(),
             hash,
             server_hash,
             Some(ConnectionInfo::new(conn_id, peer, reconnect)),
@@ -1288,7 +1454,8 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
             conn = session.conn_id,
             uid = %short_id(&own.uid),
             nickname = %own.nickname,
-            channel = %own.channel,
+            channel = %own.channel.as_deref().unwrap_or("-"),
+            channel_model = session.mode.as_str(),
             slot = own.slot,
             peer = %session.peer,
             reconnect = session.reconnected,
@@ -1443,27 +1610,7 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
     {
         let mut hub = app.hub.lock().await;
         let old_channel = session.member.read().unwrap().channel.clone();
-        let still_current = hub
-            .sessions
-            .get(&uid)
-            .is_some_and(|current| Arc::ptr_eq(current, &session));
-        if still_current {
-            hub.sessions.remove(&uid);
-            cleanup_empty_channel(&app, &mut hub, old_channel).await;
-            notify(&hub);
-        } else {
-            // S2 takeover already inserted the replacement and sent its one
-            // snapshot. Never remove the new session or emit leave/join. Only
-            // an old channel the replacement did not inherit may need cleanup.
-            let new_in_other_channel = hub
-                .sessions
-                .get(&uid)
-                .is_some_and(|current| current.member.read().unwrap().channel != old_channel);
-            if new_in_other_channel {
-                cleanup_empty_channel(&app, &mut hub, old_channel).await;
-                notify(&hub);
-            }
-        }
+        finish_session_cleanup(&app, &mut hub, &uid, &session, old_channel).await;
     }
     let _ = writer.await;
     let cause = session
@@ -1506,11 +1653,15 @@ async fn check_channel_password(
     Ok(hash)
 }
 
+// Admission carries the verified Auth target (nullable for v2) in addition to
+// the existing connection/credential fields already supplied by socket_session.
+#[allow(clippy::too_many_arguments)]
 async fn admit(
     app: &App,
     nickname: String,
     uid: String,
-    channel: &str,
+    mode: SessionMode,
+    channel: Option<&str>,
     channel_hash: Option<String>,
     server_hash: Option<String>,
     connection: Option<ConnectionInfo>,
@@ -1538,10 +1689,26 @@ async fn admit(
     if app.store.password_hash().await? != server_hash {
         bail!("服务器密码已更改，请重新连接");
     }
-    if app.store.default_channel().await? != channel
-        || app.store.channel_password_hash(channel.into()).await? != channel_hash
-    {
-        bail!("频道配置已改变，请重新连接");
+    match mode {
+        SessionMode::Legacy => {
+            let default = app.store.default_channel().await?;
+            if channel != Some(default.as_str())
+                || app.store.channel_password_hash(default).await? != channel_hash
+            {
+                bail!("频道配置已改变，请重新连接");
+            }
+        }
+        SessionMode::V2 => {
+            // Only a verified Auth default-voice target is revalidated here;
+            // a voice-less v2 login does not depend on the default voice.
+            if let Some(voice) = channel {
+                if app.store.default_voice_channel().await?.as_deref() != Some(voice)
+                    || app.store.channel_password_hash(voice.to_owned()).await? != channel_hash
+                {
+                    bail!("频道配置已改变，请重新连接");
+                }
+            }
+        }
     }
     let access = app.store.access(uid.clone()).await?;
 
@@ -1562,39 +1729,84 @@ async fn admit(
         }
     });
 
-    // S2 takeover inherits the old channel when it still exists and the refreshed
-    // access permits it; otherwise fall back to the authenticated default channel.
-    let mut member_channel = channel.to_owned();
+    // S2 takeover inherits the old location when it still exists and the
+    // refreshed access permits it; otherwise it falls back to the authenticated
+    // default target. v2 only inherits a Voice channel, so a legacy session
+    // sitting in a text channel is never adopted as a v2 voice location.
+    let mut member_channel: Option<String>;
     let mut inherited_channel = false;
-    if let Some(state) = &old {
-        if let Some(room) = hub
-            .rooms
-            .iter()
-            .find(|room| room.channel.id == state.channel)
-        {
-            if access.can(ViewChannel, Some(&state.channel))
-                && (room.channel.kind != ChannelKind::Voice
-                    || access.can(JoinVoice, Some(&state.channel)))
-            {
-                if state.channel != channel {
-                    inherited_channel = true;
+    match mode {
+        SessionMode::Legacy => {
+            let default = channel.context("缺少准入频道")?;
+            member_channel = Some(default.to_owned());
+            if let Some(state) = &old {
+                if let Some(old_channel) = state.channel.as_deref() {
+                    if let Some(room) = hub.rooms.iter().find(|room| room.channel.id == old_channel)
+                    {
+                        if access.can(ViewChannel, Some(old_channel))
+                            && (room.channel.kind != ChannelKind::Voice
+                                || access.can(JoinVoice, Some(old_channel)))
+                        {
+                            if old_channel != default {
+                                inherited_channel = true;
+                            }
+                            member_channel = Some(old_channel.to_owned());
+                        }
+                    }
                 }
-                member_channel = state.channel.clone();
+            }
+            // Legacy fallback validation keeps the original error behavior.
+            let target = member_channel.as_deref().context("缺少准入频道")?;
+            let room = hub
+                .rooms
+                .iter()
+                .find(|r| r.channel.id == target)
+                .context(Rejected("频道不存在"))?;
+            if !access.can(ViewChannel, Some(target))
+                || (room.channel.kind == ChannelKind::Voice && !access.can(JoinVoice, Some(target)))
+            {
+                bail!(Rejected("没有进入默认频道的权限"));
+            }
+        }
+        SessionMode::V2 => {
+            // Auth only passes Some(...) after verifying the default voice
+            // password. Never auto-enter a voice that was not verified; if the
+            // verified default is no longer usable under fresh access, remain
+            // voice-less instead of failing the whole login.
+            let mut candidate = channel.map(|value| value.to_owned());
+            if let Some(voice) = candidate.as_deref() {
+                let usable = hub
+                    .rooms
+                    .iter()
+                    .any(|r| r.channel.id == voice && r.channel.kind == ChannelKind::Voice)
+                    && access.can(ViewChannel, Some(voice))
+                    && access.can(JoinVoice, Some(voice));
+                if !usable {
+                    candidate = None;
+                }
+            }
+            member_channel = candidate;
+            if let Some(state) = &old {
+                if let Some(old_channel) = state.channel.as_deref() {
+                    if let Some(room) = hub.rooms.iter().find(|room| room.channel.id == old_channel)
+                    {
+                        if room.channel.kind == ChannelKind::Voice
+                            && access.can(ViewChannel, Some(old_channel))
+                            && access.can(JoinVoice, Some(old_channel))
+                        {
+                            if channel != Some(old_channel) {
+                                inherited_channel = true;
+                            }
+                            member_channel = Some(old_channel.to_owned());
+                        }
+                    }
+                }
             }
         }
     }
-    let room = hub
-        .rooms
-        .iter()
-        .find(|r| r.channel.id == member_channel)
-        .context(Rejected("频道不存在"))?;
-    if !access.can(ViewChannel, Some(&member_channel))
-        || (room.channel.kind == ChannelKind::Voice
-            && !access.can(JoinVoice, Some(&member_channel)))
-    {
-        bail!(Rejected("没有进入默认频道的权限"));
-    }
-    let permissions = access.permissions(&member_channel);
+    let permissions = member_channel
+        .as_deref()
+        .map_or_else(Permissions::none, |channel| access.permissions(channel));
     let privilege_available = app.store.privilege_available().await?;
 
     let slot = if let Some(state) = &old {
@@ -1612,7 +1824,22 @@ async fn admit(
     let nickname = old
         .as_ref()
         .map_or(nickname, |state| state.nickname.clone());
-    let priority = old.as_ref().is_some_and(|state| state.priority);
+    let priority = if mode == SessionMode::Legacy {
+        // Legacy takeover keeps the original priority inheritance rule.
+        old.as_ref().is_some_and(|state| state.priority)
+    } else {
+        // v2 only carries priority when the voice location is inherited
+        // unchanged and UsePriority still permits it there. A fallback voice
+        // or a voice-less fallback never reuses an old channel's priority.
+        old.as_ref().is_some_and(|state| {
+            state.priority
+                && state.channel.is_some()
+                && state.channel.as_deref() == member_channel.as_deref()
+                && member_channel
+                    .as_deref()
+                    .is_some_and(|channel| access.can(UsePriority, Some(channel)))
+        })
+    };
     let send = old.as_ref().is_some_and(|state| state.send) && permissions.speak;
     let receive = old.as_ref().is_none_or(|state| state.receive);
     let transmission = old.as_ref().map_or(0, |state| state.transmission);
@@ -1624,6 +1851,7 @@ async fn admit(
     let cancel = app.shutdown.child_token();
     let session = Arc::new(Session {
         token: uuid::Uuid::new_v4().to_string(),
+        mode,
         files: RwLock::new(FileScope::new(&cancel)),
         access: RwLock::new(access),
         priority: Arc::new(AtomicBool::new(priority)),
@@ -1757,8 +1985,26 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
         Command::Join {
             channel, password, ..
         } => {
-            if session.member.read().unwrap().channel == channel {
+            if session.member.read().unwrap().channel.as_deref() == Some(channel.as_str()) {
                 return Ok(());
+            }
+            let v2 = session.mode == SessionMode::V2;
+            if v2 {
+                // v2 join only accepts voice channels. Type matching is a
+                // business error reported before password verification, and a
+                // failed join leaves the current voice location untouched.
+                let hub = app.hub.lock().await;
+                if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                    bail!("连接已结束");
+                }
+                let room = hub
+                    .rooms
+                    .iter()
+                    .find(|r| r.channel.id == channel)
+                    .context(Rejected("频道不存在"))?;
+                if room.channel.kind != ChannelKind::Voice {
+                    bail!(Rejected(TEXT_CHANNEL_JOIN_REJECTED));
+                }
             }
             let hash = check_channel_password(app, &channel, password).await?;
             let mut hub = app.hub.lock().await;
@@ -1768,7 +2014,11 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             if app.store.channel_password_hash(channel.clone()).await? != hash {
                 bail!("频道配置已改变，请重新加入");
             }
-            check_join(&hub, session, &channel)?;
+            if v2 {
+                check_join_voice(&hub, session, &channel)?;
+            } else {
+                check_join(&hub, session, &channel)?;
+            }
             session.stop_voice().await;
             session.priority.store(false, Ordering::Release);
             {
@@ -1776,12 +2026,17 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                 scope.channel.cancel();
                 *scope = FileScope::new(&session.cancel);
             }
-            let previous = std::mem::replace(&mut session.member.write().unwrap().channel, channel);
-            cleanup_empty_channel(app, &mut hub, previous).await;
+            let previous = session.member.write().unwrap().channel.replace(channel);
+            if let Some(previous) = previous {
+                cleanup_empty_channel(app, &mut hub, previous).await;
+            }
             refresh_access(app, &hub).await?;
             notify(&hub);
         }
         Command::Text { text, scope, .. } => {
+            if session.mode == SessionMode::V2 && scope == TextScope::Channel {
+                bail!(V2_TEXT_UNAVAILABLE);
+            }
             // Persist and broadcast while holding the hub lock so live event
             // order matches durable `seq` order across concurrent senders.
             let hub = app.hub.lock().await;
@@ -1820,6 +2075,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                     }
                 }
                 TextScope::Channel => {
+                    let channel = own.channel.clone().context("频道不存在")?;
                     if !own.permissions.text {
                         bail!("没有发送频道消息的权限");
                     }
@@ -1830,7 +2086,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                         .store
                         .append_text_message(
                             TextScope::Channel,
-                            Some(own.channel.clone()),
+                            Some(channel.clone()),
                             own.uid.clone(),
                             own.nickname.clone(),
                             text.clone(),
@@ -1838,13 +2094,13 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
                         .await?;
                     for target in hub.sessions.values().filter(|s| {
                         !s.cancel.is_cancelled()
-                            && s.member.read().unwrap().channel == own.channel
-                            && s.can(ReadMessages, &own.channel)
+                            && s.member.read().unwrap().channel.as_deref() == Some(channel.as_str())
+                            && s.can(ReadMessages, &channel)
                     }) {
                         target.emit(Event::Text {
                             uid: own.uid.clone(),
                             nickname: own.nickname.clone(),
-                            channel: own.channel.clone(),
+                            channel: channel.clone(),
                             text: text.clone(),
                             seq: Some(message.seq),
                             created_at: Some(message.created_at),
@@ -1857,6 +2113,9 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             native::start(app, session, request, pending.voice_cancel).await?;
         }
         Command::Attachment { file, text, .. } => {
+            if session.mode == SessionMode::V2 {
+                bail!(V2_TEXT_UNAVAILABLE);
+            }
             // Validate before publishing: caption and file form one channel event.
             if text.len() > 4000 {
                 bail!("消息长度不能超过 4000 字节");
@@ -1866,6 +2125,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             // matches history order.
             let hub = app.hub.lock().await;
             let own = session.member.read().unwrap().clone();
+            let channel = own.channel.clone().context("频道不存在")?;
             if !own.permissions.text {
                 bail!("没有发送消息的权限，请管理员授权");
             }
@@ -1878,7 +2138,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             let message = app
                 .store
                 .append_attachment_message(
-                    own.channel.clone(),
+                    channel.clone(),
                     own.uid.clone(),
                     own.nickname.clone(),
                     file,
@@ -1890,14 +2150,15 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             let event = Event::Attachment {
                 uid: own.uid,
                 nickname: own.nickname,
-                channel: own.channel.clone(),
+                channel: channel.clone(),
                 file: attachment,
                 text: message.text,
                 seq: Some(message.seq),
                 created_at: Some(message.created_at),
             };
             for target in hub.sessions.values().filter(|s| {
-                s.member.read().unwrap().channel == own.channel && s.can(ReadMessages, &own.channel)
+                s.member.read().unwrap().channel.as_deref() == Some(channel.as_str())
+                    && s.can(ReadMessages, &channel)
             }) {
                 target.emit(event.clone());
             }
@@ -1908,6 +2169,9 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             before,
             limit,
         } => {
+            if session.mode == SessionMode::V2 && scope == TextScope::Channel {
+                bail!(V2_TEXT_UNAVAILABLE);
+            }
             let own = session.member.read().unwrap().clone();
             let limit = match limit {
                 None => history::HISTORY_PAGE_DEFAULT,
@@ -1919,10 +2183,11 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             let (db_channel, event_channel) = match scope {
                 TextScope::Server => (None, None),
                 TextScope::Channel => {
-                    if !session.can(ReadMessages, &own.channel) {
+                    let channel = own.channel.clone().context("频道不存在")?;
+                    if !session.can(ReadMessages, &channel) {
                         bail!("没有读取此频道消息的权限");
                     }
-                    (Some(own.channel.clone()), Some(own.channel.clone()))
+                    (Some(channel.clone()), Some(channel))
                 }
             };
             let before = before
@@ -1980,10 +2245,46 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
         Command::VoiceStop { .. } => {
             session.stop_voice().await;
         }
+        Command::LeaveVoice { .. } => {
+            if session.mode == SessionMode::Legacy {
+                bail!(LEGACY_MODEL_REJECTED);
+            }
+            let mut hub = app.hub.lock().await;
+            if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                bail!("连接已结束");
+            }
+            let previous = session.member.read().unwrap().channel.clone();
+            let Some(previous) = previous else {
+                // Idempotent when already voice-less: no media generation bump,
+                // no cleanup/refresh, and no duplicate VoiceState event.
+                session.priority.store(false, Ordering::Release);
+                return Ok(());
+            };
+            session.stop_voice().await;
+            session.priority.store(false, Ordering::Release);
+            {
+                // Stage 2 keeps the legacy single-current-channel FileScope
+                // for v2 voice sessions (HTTP target auth is stage 4), so
+                // leaving the voice channel cancels in-flight current-channel
+                // transfers exactly like switching channels does.
+                let mut scope = session.files.write().unwrap();
+                scope.channel.cancel();
+                *scope = FileScope::new(&session.cancel);
+            }
+            session.member.write().unwrap().channel = None;
+            cleanup_empty_channel(app, &mut hub, previous).await;
+            refresh_access(app, &hub).await?;
+            notify(&hub);
+        }
         Command::Controls { send, receive, .. } => {
             let hub = app.hub.lock().await;
+            let channel = session.member.read().unwrap().channel.clone();
             if send || receive {
-                require_voice_channel(&hub, &session.member.read().unwrap().channel)?;
+                match (session.mode, channel.as_deref()) {
+                    (SessionMode::V2, None) => bail!(NO_VOICE_REJECTED),
+                    (_, Some(channel)) => require_voice_channel(&hub, channel)?,
+                    (SessionMode::Legacy, None) => bail!("频道不存在"),
+                }
             }
             if send && !session.speak.load(Ordering::Acquire) {
                 bail!("没有发言权限");
@@ -2011,6 +2312,28 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
 #[cfg(test)]
 async fn manage(app: &Arc<App>, command: ManagementCommand) -> Result<()> {
     manage_as(app, command, AdminActor::Local).await
+}
+#[cfg(test)]
+async fn admit_legacy(
+    app: &App,
+    nickname: String,
+    uid: String,
+    channel: &str,
+    channel_hash: Option<String>,
+    server_hash: Option<String>,
+    connection: Option<ConnectionInfo>,
+) -> Result<(Arc<Session>, mpsc::Receiver<Event>)> {
+    admit(
+        app,
+        nickname,
+        uid,
+        SessionMode::Legacy,
+        Some(channel),
+        channel_hash,
+        server_hash,
+        connection,
+    )
+    .await
 }
 async fn manage_as(app: &Arc<App>, command: ManagementCommand, actor: AdminActor) -> Result<()> {
     let _permit = app
@@ -2103,7 +2426,7 @@ async fn apply_management(
                 .check_priority(actor, uid.clone(), channel.clone(), enabled)
                 .await?;
             let target = hub.sessions.get(&uid).context(Rejected("成员已离线"))?;
-            if target.member.read().unwrap().channel != channel {
+            if target.member.read().unwrap().channel.as_deref() != Some(channel.as_str()) {
                 bail!(Rejected("成员已离开目标频道"));
             }
             require_voice_channel(&hub, &channel)?;
@@ -2268,15 +2591,34 @@ async fn apply_management(
             // Serialize admission and deletion. Validate every fallback before committing:
             // a failed deletion must neither remove the room nor move any occupant.
             let mut hub = app.hub.lock().await;
-            let destination = app.store.default_channel().await?;
-            let targets: Vec<_> = hub
+            let legacy_destination = app.store.default_channel().await?;
+            // Legacy occupants return to the legacy default target (old rule).
+            // v2 voice occupants prefer the default voice when permitted and
+            // otherwise become voice-less; they never fall back to a text channel.
+            let candidates: Vec<_> = hub
                 .sessions
                 .values()
-                .filter(|s| !s.cancel.is_cancelled() && s.member.read().unwrap().channel == id)
+                .filter(|s| {
+                    !s.cancel.is_cancelled()
+                        && s.member.read().unwrap().channel.as_deref() == Some(id.as_str())
+                })
                 .cloned()
                 .collect();
-            for target in &targets {
-                check_join(&hub, target, &destination)?;
+            let mut targets: Vec<(Arc<Session>, Option<String>)> = Vec::new();
+            for target in candidates {
+                let destination = match target.mode {
+                    SessionMode::Legacy => {
+                        check_join(&hub, &target, &legacy_destination)?;
+                        Some(legacy_destination.clone())
+                    }
+                    SessionMode::V2 => {
+                        let uid = target.member.read().unwrap().uid.clone();
+                        let access = app.store.access(uid).await?;
+                        let default_voice = app.store.default_voice_channel().await?;
+                        default_voice_candidate(&access, default_voice.as_deref())
+                    }
+                };
+                targets.push((target, destination));
             }
             let channel_name = hub
                 .rooms
@@ -2289,7 +2631,7 @@ async fn apply_management(
                 .values()
                 .filter(|s| {
                     !s.cancel.is_cancelled()
-                        && s.member.read().unwrap().channel != id
+                        && s.member.read().unwrap().channel.as_deref() != Some(id.as_str())
                         && s.can(ViewChannel, &id)
                 })
                 .cloned()
@@ -2303,11 +2645,11 @@ async fn apply_management(
                     id.clone(),
                     targets
                         .iter()
-                        .map(|s| s.member.read().unwrap().uid.clone())
+                        .map(|(s, _)| s.member.read().unwrap().uid.clone())
                         .collect(),
                 )
                 .await?;
-            for target in &targets {
+            for (target, destination) in &targets {
                 target.stop_voice().await;
                 {
                     let mut scope = target.files.write().unwrap();
@@ -2325,9 +2667,13 @@ async fn apply_management(
                     message: format!("频道“{channel_name}”已删除"),
                 });
             }
-            for target in targets {
+            for (target, destination) in targets {
                 target.emit(Event::Notice {
-                    message: "所在频道已删除，已返回默认频道".into(),
+                    message: if target.mode == SessionMode::V2 && destination.is_none() {
+                        "所在频道已删除，当前未加入语音频道".into()
+                    } else {
+                        "所在频道已删除，已返回默认频道".into()
+                    },
                 });
             }
             // Message attachment objects are removed after the room and occupants
@@ -2387,6 +2733,30 @@ fn check_join(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
     }
     Ok(())
 }
+fn check_join_voice(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
+    let room = hub
+        .rooms
+        .iter()
+        .find(|r| r.channel.id == channel)
+        .context(Rejected("频道不存在"))?;
+    if room.channel.kind != ChannelKind::Voice {
+        bail!(Rejected(TEXT_CHANNEL_JOIN_REJECTED));
+    }
+    if !session.can(ViewChannel, channel) || !session.can(JoinVoice, channel) {
+        bail!(Rejected("没有进入频道的权限"));
+    }
+    Ok(())
+}
+/// The default voice channel a v2 login or transition may enter: it must exist
+/// and the target identity must hold both `ViewChannel` and `JoinVoice` there.
+/// Otherwise the v2 session stays/becomes voice-less instead of failing login.
+fn default_voice_candidate(access: &AccessState, default_voice: Option<&str>) -> Option<String> {
+    default_voice
+        .filter(|channel| {
+            access.can(ViewChannel, Some(*channel)) && access.can(JoinVoice, Some(*channel))
+        })
+        .map(str::to_owned)
+}
 async fn remove_member(
     app: &Arc<App>,
     actor: AdminActor,
@@ -2394,6 +2764,14 @@ async fn remove_member(
     source: String,
     password: String,
 ) -> Result<()> {
+    let mode = {
+        let hub = app.hub.lock().await;
+        hub.sessions.get(&uid).map(|session| session.mode)
+    };
+    if mode == Some(SessionMode::V2) {
+        return remove_voice_member(app, actor, uid, source, password).await;
+    }
+    // Legacy removal keeps the original single-current-channel behavior.
     let destination = app.store.default_channel().await?;
     let hash = check_channel_password(app, &destination, password).await?;
     let mut hub = app.hub.lock().await;
@@ -2402,7 +2780,16 @@ async fn remove_member(
         .get(&uid)
         .context(Rejected("成员已离线"))?
         .clone();
-    let previous = target.member.read().unwrap().channel.clone();
+    if target.mode != SessionMode::Legacy {
+        bail!(Rejected("成员状态已改变，请重试"));
+    }
+    let previous = target
+        .member
+        .read()
+        .unwrap()
+        .channel
+        .clone()
+        .context(Rejected("成员未加入语音频道"))?;
     if previous == destination {
         bail!(Rejected("成员已在目标频道"));
     }
@@ -2426,13 +2813,109 @@ async fn remove_member(
         scope.channel.cancel();
         *scope = FileScope::new(&target.cancel);
     }
-    target.member.write().unwrap().channel = destination;
+    target.member.write().unwrap().channel = Some(destination);
     target.priority.store(false, Ordering::Release);
     cleanup_empty_channel(app, &mut hub, previous).await;
     refresh_access(app, &hub).await?;
     notify(&hub);
     target.emit(Event::Notice {
         message: "你已被踢出频道，已返回默认频道".into(),
+    });
+    Ok(())
+}
+/// v2 `RemoveMember` moves a voice occupant back to the default voice (when it
+/// exists and the target may enter it) or to the voice-less state. It never
+/// applies the legacy default-text destination and never touches a v2 member
+/// that has no voice location.
+async fn remove_voice_member(
+    app: &Arc<App>,
+    actor: AdminActor,
+    uid: String,
+    source: String,
+    password: String,
+) -> Result<()> {
+    let (peeked_target, previous, default_voice, destination) = {
+        let hub = app.hub.lock().await;
+        let target = hub
+            .sessions
+            .get(&uid)
+            .context(Rejected("成员已离线"))?
+            .clone();
+        if target.mode != SessionMode::V2 {
+            bail!(Rejected("成员状态已改变，请重试"));
+        }
+        let previous = target
+            .member
+            .read()
+            .unwrap()
+            .channel
+            .clone()
+            .context(Rejected("成员未加入语音频道"))?;
+        if source != previous {
+            bail!(Rejected("成员已离开目标频道"));
+        }
+        require_voice_channel(&hub, &previous)?;
+        let access = app.store.access(uid.clone()).await?;
+        let default_voice = app.store.default_voice_channel().await?;
+        let destination = default_voice_candidate(&access, default_voice.as_deref());
+        if destination.as_deref() == Some(previous.as_str()) {
+            bail!(Rejected("成员已在目标频道"));
+        }
+        (target, previous, default_voice, destination)
+    };
+    // Password verification is the only expensive step; keep it outside the
+    // hub lock and revalidate the complete plan underneath the lock below.
+    let verified_hash = match destination.as_deref() {
+        Some(channel) => Some(check_channel_password(app, channel, password).await?),
+        None => None,
+    };
+    let mut hub = app.hub.lock().await;
+    let target = hub
+        .sessions
+        .get(&uid)
+        .context(Rejected("成员已离线"))?
+        .clone();
+    if !Arc::ptr_eq(&target, &peeked_target) || target.mode != SessionMode::V2 {
+        bail!(Rejected("成员状态已改变，请重试"));
+    }
+    if target.member.read().unwrap().channel.as_deref() != Some(previous.as_str()) {
+        bail!(Rejected("成员已离开目标频道"));
+    }
+    require_voice_channel(&hub, &previous)?;
+    let access = app.store.access(uid.clone()).await?;
+    let latest_default = app.store.default_voice_channel().await?;
+    let latest_destination = default_voice_candidate(&access, latest_default.as_deref());
+    if latest_default != default_voice || latest_destination != destination {
+        bail!(Rejected("默认频道已改变"));
+    }
+    if let Some(channel) = destination.as_deref() {
+        check_join_voice(&hub, &target, channel)?;
+        let current_hash = app.store.channel_password_hash(channel.to_owned()).await?;
+        if Some(current_hash) != verified_hash {
+            bail!(Rejected("频道密码已改变"));
+        }
+    }
+    app.store
+        .check_remove_member_to(actor, uid, &previous, destination.as_deref())
+        .await?;
+    target.stop_voice().await;
+    {
+        let mut scope = target.files.write().unwrap();
+        scope.channel.cancel();
+        *scope = FileScope::new(&target.cancel);
+    }
+    let returned = destination.is_some();
+    target.member.write().unwrap().channel = destination;
+    target.priority.store(false, Ordering::Release);
+    cleanup_empty_channel(app, &mut hub, previous).await;
+    refresh_access(app, &hub).await?;
+    notify(&hub);
+    target.emit(Event::Notice {
+        message: if returned {
+            "你已被踢出频道，已返回默认频道".into()
+        } else {
+            "你已被踢出频道，当前未加入语音频道".into()
+        },
     });
     Ok(())
 }
@@ -2449,7 +2932,7 @@ fn require_voice_channel(hub: &Hub, channel: &str) -> Result<()> {
 }
 fn voice_context_valid(session: &Session, channel: &str, generation: u64) -> bool {
     !session.cancel.is_cancelled()
-        && session.member.read().unwrap().channel == channel
+        && session.member.read().unwrap().channel.as_deref() == Some(channel)
         && session.transmission.load(Ordering::Acquire) == generation
         && session.can(ViewChannel, channel)
         && session.can(JoinVoice, channel)
@@ -2494,6 +2977,7 @@ mod tests {
             media_public: None,
             media_port: 0,
             control_timeout: Duration::from_secs(30),
+            legacy_clients: Default::default(),
         };
         (temp, App::new(config, store).await.unwrap(), public)
     }
@@ -2574,7 +3058,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let result = admit(
+        let result = admit_legacy(
             &app,
             "pending".into(),
             identity.uid,
@@ -2608,7 +3092,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(admit(
+        assert!(admit_legacy(
             &app,
             "pending".into(),
             identity.uid,
@@ -2646,7 +3130,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(admit(
+        assert!(admit_legacy(
             &app,
             "pending".into(),
             identity.uid,
@@ -2662,6 +3146,290 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_admission_rejects_a_default_voice_password_changed_after_verification() {
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        let hash = check_channel_password(&app, "lobby-voice", String::new())
+            .await
+            .unwrap();
+        manage(
+            &app,
+            ManagementCommand::ChannelPassword {
+                id: "lobby-voice".into(),
+                password: Some("new-secret".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(admit(
+            &app,
+            "v2 pending".into(),
+            identity.uid,
+            SessionMode::V2,
+            Some("lobby-voice"),
+            hash,
+            None,
+            None
+        )
+        .await
+        .is_err());
+        assert!(app.hub.lock().await.sessions.is_empty());
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_admission_rejects_a_default_voice_changed_after_verification() {
+        use crate::protocol::{ChannelLifetime, ChannelUpdate};
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        let hash = check_channel_password(&app, "lobby-voice", String::new())
+            .await
+            .unwrap();
+        manage(
+            &app,
+            ManagementCommand::ConfigureChannel {
+                config: ChannelUpdate {
+                    audio_bitrate: None,
+                    description: None,
+                    id: None,
+                    name: "new v2 default".into(),
+                    kind: ChannelKind::Voice,
+                    lifetime: ChannelLifetime::Permanent,
+                    after: None,
+                    password: ChannelPasswordChange::Keep,
+                    make_default: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(admit(
+            &app,
+            "v2 pending".into(),
+            identity.uid,
+            SessionMode::V2,
+            Some("lobby-voice"),
+            hash,
+            None,
+            None
+        )
+        .await
+        .is_err());
+        assert!(app.hub.lock().await.sessions.is_empty());
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_admission_falls_back_voice_less_when_default_voice_permission_is_removed_after_verification(
+    ) {
+        use crate::permissions::{Capability, GroupInput, GroupKind};
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        let uid = identity.uid.clone();
+        let hash = check_channel_password(&app, "lobby-voice", String::new())
+            .await
+            .unwrap();
+        // Auth observed a permitted default voice; a concurrent grant change
+        // before admit leaves View/Subscribe but removes JoinVoice.
+        manage(
+            &app,
+            ManagementCommand::SaveGroup {
+                config: GroupInput {
+                    id: None,
+                    kind: GroupKind::Server,
+                    name: "admit-no-join".into(),
+                    capabilities: vec![
+                        Capability::ViewChannel,
+                        Capability::Subscribe,
+                        Capability::ReadMessages,
+                        Capability::ListFiles,
+                    ],
+                    assignable: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let group = app
+            .store
+            .permission_config(AdminActor::Local)
+            .await
+            .unwrap()
+            .groups
+            .into_iter()
+            .find(|group| group.name == "admit-no-join")
+            .unwrap()
+            .id;
+        manage(
+            &app,
+            ManagementCommand::ServerGroups {
+                uid: uid.clone(),
+                groups: vec![group],
+            },
+        )
+        .await
+        .unwrap();
+        let (session, mut events) = admit(
+            &app,
+            "v2 fallback".into(),
+            uid.clone(),
+            SessionMode::V2,
+            Some("lobby-voice"),
+            hash,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.member.read().unwrap().channel, None);
+        assert_eq!(
+            session.member.read().unwrap().permissions,
+            Permissions::none()
+        );
+        assert!(!session.speak.load(Ordering::Acquire));
+        assert!(!session.send.load(Ordering::Acquire));
+        let Some(Event::Welcome { snapshot, .. }) = events.recv().await else {
+            panic!("missing v2 welcome")
+        };
+        let own = snapshot
+            .members
+            .iter()
+            .find(|member| member.uid == uid)
+            .unwrap();
+        assert_eq!(own.channel, None);
+        assert_eq!(own.permissions, Permissions::none());
+        assert!(handle(
+            &app,
+            &session,
+            PendingCommand {
+                command: Command::Voice {
+                    request: "no-voice".into(),
+                },
+                voice_cancel: session.cancel.child_token(),
+            },
+        )
+        .await
+        .is_err());
+        session.cancel.cancel();
+        app.hub.lock().await.sessions.remove(&uid);
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_admission_clears_priority_when_the_old_voice_cannot_be_inherited() {
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        let uid = identity.uid.clone();
+        let (old, _events) = admit_legacy(
+            &app,
+            "old".into(),
+            uid.clone(),
+            "lobby-voice",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Simulate an old voice location that no longer exists while priority
+        // was enabled there. The v2 reconnect falls back to the default voice.
+        old.priority.store(true, Ordering::Release);
+        old.member.write().unwrap().channel = Some("missing-voice".into());
+        let hash = check_channel_password(&app, "lobby-voice", String::new())
+            .await
+            .unwrap();
+        let (session, _events) = admit(
+            &app,
+            "reconnected".into(),
+            uid.clone(),
+            SessionMode::V2,
+            Some("lobby-voice"),
+            hash,
+            None,
+            Some(ConnectionInfo::new(
+                99,
+                "127.0.0.1:1".parse().unwrap(),
+                true,
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session.member.read().unwrap().channel.as_deref(),
+            Some("lobby-voice")
+        );
+        assert!(
+            !session.priority.load(Ordering::Acquire),
+            "priority from a non-inherited voice location must not survive"
+        );
+        session.end("test finished");
+        app.hub.lock().await.sessions.remove(&uid);
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn takeover_cleanup_removes_temporary_channel_when_replacement_already_disconnected() {
+        use crate::protocol::{ChannelLifetime, ChannelUpdate};
+        let (_temp, app, public) = admission_fixture().await;
+        let identity = app.store.authenticate(public, String::new()).await.unwrap();
+        let (old, _events) = admit_legacy(
+            &app,
+            "old".into(),
+            identity.uid.clone(),
+            "lobby-voice",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        manage(
+            &app,
+            ManagementCommand::ConfigureChannel {
+                config: ChannelUpdate {
+                    audio_bitrate: None,
+                    description: None,
+                    id: None,
+                    name: "race-temp-voice".into(),
+                    kind: ChannelKind::Voice,
+                    lifetime: ChannelLifetime::Temporary,
+                    after: None,
+                    password: ChannelPasswordChange::Keep,
+                    make_default: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let temp = app
+            .store
+            .channels()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|channel| channel.name == "race-temp-voice")
+            .unwrap()
+            .id;
+        // Simulate the S2 takeover race: the old voice location is temporary,
+        // the replacement moved elsewhere (or voice-less), and that replacement
+        // already disconnected before this old task obtained the hub lock.
+        old.member.write().unwrap().channel = Some(temp.clone());
+        let mut hub = app.hub.lock().await;
+        hub.sessions.remove(&identity.uid);
+        finish_session_cleanup(&app, &mut hub, &identity.uid, &old, Some(temp.clone())).await;
+        assert!(!hub.rooms.iter().any(|room| room.channel.id == temp));
+        drop(hub);
+        assert!(app
+            .store
+            .channels()
+            .await
+            .unwrap()
+            .iter()
+            .all(|channel| channel.id != temp));
+        app.drain().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn admission_uses_permissions_changed_after_authentication() {
         let (_temp, app, public) = admission_fixture().await;
         let authenticated = app
@@ -2670,7 +3438,7 @@ mod tests {
             .await
             .unwrap();
         let uid = authenticated.uid.clone();
-        let (old, _old_events) = admit(
+        let (old, _old_events) = admit_legacy(
             &app,
             "old".into(),
             authenticated.uid,
@@ -2714,7 +3482,7 @@ mod tests {
             .unwrap();
         old.cancel.cancel();
         app.hub.lock().await.sessions.remove(&uid);
-        let (current, mut events) = admit(
+        let (current, mut events) = admit_legacy(
             &app,
             "reconnected".into(),
             pending.uid,
@@ -2759,7 +3527,7 @@ mod tests {
             .await
             .unwrap();
         let uid = authenticated.uid.clone();
-        let (old, _events) = admit(
+        let (old, _events) = admit_legacy(
             &app,
             "old".into(),
             authenticated.uid,
@@ -2783,7 +3551,7 @@ mod tests {
         assert!(old.cancel.is_cancelled());
         app.hub.lock().await.sessions.remove(&uid);
         assert!(
-            admit(
+            admit_legacy(
                 &app,
                 "reconnected".into(),
                 pending.uid,
@@ -2807,7 +3575,7 @@ mod tests {
         let pending = app.store.authenticate(public, String::new()).await.unwrap();
         app.drain().await.unwrap();
         assert!(
-            admit(
+            admit_legacy(
                 &app,
                 "too late".into(),
                 pending.uid,
@@ -2827,9 +3595,10 @@ mod tests {
     async fn read_timeout_reason_is_not_overwritten_by_late_slow_client_emit() {
         let (_temp, app, public) = admission_fixture().await;
         let uid = crate::identity::key(&public).unwrap().0;
-        let (session, _rx) = admit(&app, "slow".into(), uid, "lobby-voice", None, None, None)
-            .await
-            .unwrap();
+        let (session, _rx) =
+            admit_legacy(&app, "slow".into(), uid, "lobby-voice", None, None, None)
+                .await
+                .unwrap();
         let timeout_message = "控制连接读取超时（150 ms 无消息），连接已结束";
         session.end_with(CloseCause::ReadTimeout { timeout_ms: 150 }, timeout_message);
         // Fill the 128-event outbound queue (Welcome + 127 notices), then make
@@ -2863,14 +3632,15 @@ mod tests {
     async fn pending_voice_cannot_survive_move_away_and_back_or_channel_revocation() {
         let (_temp, app, public) = admission_fixture().await;
         let uid = crate::identity::key(&public).unwrap().0;
-        let (session, _) = admit(&app, "pending".into(), uid, "lobby-voice", None, None, None)
-            .await
-            .unwrap();
+        let (session, _) =
+            admit_legacy(&app, "pending".into(), uid, "lobby-voice", None, None, None)
+                .await
+                .unwrap();
         let before = session.transmission.load(Ordering::Acquire);
         assert!(voice_context_valid(&session, "lobby-voice", before));
-        session.member.write().unwrap().channel = "elsewhere".into();
+        session.member.write().unwrap().channel = Some("elsewhere".into());
         session.stop_voice().await;
-        session.member.write().unwrap().channel = "lobby-voice".into();
+        session.member.write().unwrap().channel = Some("lobby-voice".into());
         assert!(
             !voice_context_valid(&session, "lobby-voice", before),
             "returning to the same ID must not revive an old media handshake"

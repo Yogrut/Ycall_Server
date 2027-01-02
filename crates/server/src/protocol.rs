@@ -2,6 +2,10 @@ use crate::permissions::{AccessState, GroupDefaults, GroupInput, GroupMember, Pe
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 pub const VERSION: u32 = 1;
+/// Channel-model capability advertised in `Challenge.channel_model` and
+/// opted into through `Auth.channel_model`. `VERSION` stays 1 for legacy
+/// clients; the channel model is negotiated separately.
+pub const CHANNEL_MODEL_V2: u32 = 2;
 // Compact effective flags in member snapshots, derived only from AccessState.
 // This is a display/transport projection, never an independent source of authorization.
 #[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq)]
@@ -21,6 +25,20 @@ impl Default for Permissions {
     fn default() -> Self {
         Self {
             speak: true,
+            text: false,
+            attach_files: false,
+            upload: false,
+            download: false,
+            delete_files: false,
+        }
+    }
+}
+impl Permissions {
+    /// No channel-scoped capabilities are projected for a v2 session without a
+    /// voice location (there is no current voice channel to project from).
+    pub fn none() -> Self {
+        Self {
+            speak: false,
             text: false,
             attach_files: false,
             upload: false,
@@ -122,7 +140,12 @@ pub struct Member {
     pub priority: bool,
     pub uid: String,
     pub nickname: String,
-    pub channel: String,
+    /// Legacy sessions always carry their single current channel as a string.
+    /// v2 sessions carry their voice channel, or `null` while they have no
+    /// voice location. Legacy viewers never receive a `null` channel.
+    #[serde(default)]
+    #[ts(type = "string | null")]
+    pub channel: Option<String>,
     pub slot: u16,
     pub admin: bool,
     pub permissions: Permissions,
@@ -327,6 +350,11 @@ pub enum Command {
         /// over an existing same-UID session. Ordinary logins omit it.
         #[serde(default)]
         reconnect: bool,
+        /// Capability-gated channel-model opt-in. Omitted (or 0) keeps the
+        /// legacy single-channel semantics; 2 selects the v2 session model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number | null", optional)]
+        channel_model: Option<u32>,
     },
     ServerSettings {
         request: String,
@@ -373,6 +401,9 @@ pub enum Command {
     VoiceStop {
         request: String,
     },
+    LeaveVoice {
+        request: String,
+    },
     Voice {
         request: String,
     },
@@ -404,6 +435,7 @@ impl Command {
             | Self::Attachment { request, .. }
             | Self::History { request, .. }
             | Self::VoiceStop { request }
+            | Self::LeaveVoice { request }
             | Self::Voice { request }
             | Self::Controls { request, .. }
             | Self::PersonalMute { request, .. }
@@ -603,6 +635,10 @@ pub enum Event {
     },
     Challenge {
         version: u32,
+        /// Server channel-model capability. Legacy servers omit this field and
+        /// clients must not opt in or send v2-only fields/commands without it.
+        #[serde(default)]
+        channel_model: u32,
         server: String,
         nonce: String,
         password_required: bool,

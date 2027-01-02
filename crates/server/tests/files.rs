@@ -46,6 +46,7 @@ fn config(path: std::path::PathBuf, origin: String) -> Config {
         media_public: None,
         media_port: 0,
         control_timeout: std::time::Duration::from_secs(30),
+        legacy_clients: Default::default(),
     }
 }
 async fn value(response: Response) -> Value {

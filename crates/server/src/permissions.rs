@@ -644,12 +644,29 @@ impl Store {
         source: &str,
         destination: &str,
     ) -> Result<()> {
+        self.check_remove_member_to(actor, uid, source, Some(destination))
+            .await
+    }
+    /// `RemoveMember` authorization with an optional destination. Legacy
+    /// sessions always pass `Some(legacy_default)`; a v2 voice occupant that
+    /// cannot enter the default voice is moved to the voice-less state, which
+    /// no longer requires `JoinVoice` on a destination channel.
+    pub async fn check_remove_member_to(
+        &self,
+        actor: AdminActor,
+        uid: String,
+        source: &str,
+        destination: Option<&str>,
+    ) -> Result<()> {
         let source = source.to_owned();
-        let destination = destination.to_owned();
+        let destination = destination.map(str::to_owned);
         self.call(move |db| {
             require(db, &actor, RemoveMember, Some(&source))?;
-            require(db, &actor, JoinVoice, Some(&destination))?;
+            if let Some(destination) = destination.as_deref() {
+                require(db, &actor, JoinVoice, Some(destination))?;
+            }
             protect(db, &actor, &uid)?;
+            let destination = destination.as_deref().unwrap_or("");
             audit(
                 db,
                 actor.audit_name(),

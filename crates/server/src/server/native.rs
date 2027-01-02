@@ -261,18 +261,24 @@ pub(super) async fn start(
     if cancel.is_cancelled() || endpoint.cancel.is_cancelled() {
         bail!("原生语音已停止");
     }
+    let own = owner.member.read().unwrap().clone();
+    // v2 voice-less sessions have no media context. Reject before touching any
+    // media state; legacy sessions always carry a current channel (which may be
+    // a text channel and is rejected below with the old error).
+    let Some(voice_channel) = own.channel.clone() else {
+        bail!("{NO_VOICE_REJECTED}");
+    };
     owner.stop_voice().await;
     let generation = owner.transmission.load(Ordering::Acquire);
-    let own = owner.member.read().unwrap().clone();
     let hub = app.hub.lock().await;
-    require_voice_channel(&hub, &own.channel)?;
-    if !voice_context_valid(owner, &own.channel, generation) || cancel.is_cancelled() {
+    require_voice_channel(&hub, &voice_channel)?;
+    if !voice_context_valid(owner, &voice_channel, generation) || cancel.is_cancelled() {
         bail!("语音启动期间频道或权限已改变");
     }
     let media = hub
         .rooms
         .iter()
-        .find(|r| r.channel.id == own.channel)
+        .find(|r| r.channel.id == voice_channel)
         .context("频道不存在")?
         .media
         .clone();
@@ -370,7 +376,7 @@ pub(super) async fn start(
             conn = owner.conn_id,
             uid = %short_id(&own.uid),
             voice = %short_id(&id.to_string()),
-            channel = %own.channel,
+            channel = %voice_channel,
             peer = %owner.peer,
             "voice_start"
         );

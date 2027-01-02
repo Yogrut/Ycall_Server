@@ -119,6 +119,13 @@ impl Fixture {
         command
     }
     async fn start(&self, legacy: Option<&str>) -> (tokio::process::Child, String, String) {
+        self.start_with_env(legacy, &[]).await
+    }
+    async fn start_with_env(
+        &self,
+        legacy: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (tokio::process::Child, String, String) {
         let tls_port = reserve_loopback_tcp_port();
         let plaintext_port = reserve_loopback_tcp_port();
         let health_port = reserve_loopback_tcp_port();
@@ -134,6 +141,9 @@ impl Fixture {
                 "YCALL_SERVER_ORIGINS",
                 format!("http://127.0.0.1:{plaintext_port}"),
             );
+        for (key, value) in extra {
+            command.env(key, value);
+        }
         command.arg("serve");
         if let Some(value) = legacy {
             command.env("YCALL_WEB_ENABLED", value);
@@ -197,6 +207,7 @@ impl Fixture {
                 password: String::new(),
                 channel_password: String::new(),
                 reconnect: false,
+                channel_model: None,
             },
         )
         .await;
@@ -225,6 +236,17 @@ impl Fixture {
     }
 }
 async fn event(socket: &mut Socket) -> Event {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
+                return serde_json::from_str(&raw).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+async fn raw_frame(socket: &mut Socket) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
@@ -591,4 +613,116 @@ async fn invalid_cli_arguments_never_create_communication_data() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("命令："));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+}
+
+#[tokio::test]
+async fn legacy_clients_env_switch_allows_or_denies_old_auth_and_rejects_invalid_values() {
+    let fixture = Fixture::new().await;
+    let raw_url = |base: &str| format!("{}/api/ycall/ws", base.replace("http://", "ws://"));
+
+    // allow: the old Auth shape (no channel_model) still logs in.
+    let (mut child, base, _health) = fixture
+        .start_with_env(None, &[("YCALL_LEGACY_CLIENTS", "allow")])
+        .await;
+    let (mut socket, _session) = fixture.login(&base).await;
+    socket.close(None).await.unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    // deny: the same old Auth is refused with the upgrade prompt and closed;
+    // the v2 opt-in on the same process still succeeds.
+    let (mut child, base, _health) = fixture
+        .start_with_env(None, &[("YCALL_LEGACY_CLIENTS", "deny")])
+        .await;
+    let (mut legacy_socket, _) = connect_async(raw_url(&base)).await.unwrap();
+    let challenge = raw_frame(&mut legacy_socket).await;
+    assert_eq!(challenge["type"], "challenge");
+    assert_eq!(challenge["version"], 1);
+    assert_eq!(challenge["channel_model"], 2);
+    let server = challenge["server"].as_str().unwrap();
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let signature: Signature = fixture
+        .key
+        .sign(identity::challenge(server, nonce, &base).as_bytes());
+    let old_auth = serde_json::json!({
+        "type": "auth",
+        "version": 1,
+        "audience": base,
+        "public_key": fixture.public,
+        "signature": STANDARD.encode(signature.to_bytes()),
+        "nickname": "legacy",
+        "password": "",
+        "channel_password": "",
+    });
+    legacy_socket
+        .send(Message::Text(old_auth.to_string().into()))
+        .await
+        .unwrap();
+    let end = raw_frame(&mut legacy_socket).await;
+    assert_eq!(end["type"], "end");
+    assert_eq!(end["message"], "客户端版本过旧，请升级后连接");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = legacy_socket.next().await {
+            match message {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Text(raw)) => panic!("unexpected frame before close: {raw}"),
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut v2_socket, _) = connect_async(raw_url(&base)).await.unwrap();
+    let challenge = raw_frame(&mut v2_socket).await;
+    assert_eq!(challenge["type"], "challenge");
+    assert_eq!(challenge["channel_model"], 2);
+    let server = challenge["server"].as_str().unwrap();
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let signature: Signature = fixture
+        .key
+        .sign(identity::challenge(server, nonce, &base).as_bytes());
+    let v2_auth = serde_json::json!({
+        "type": "auth",
+        "version": 1,
+        "audience": base,
+        "public_key": fixture.public,
+        "signature": STANDARD.encode(signature.to_bytes()),
+        "nickname": "v2",
+        "password": "",
+        "channel_password": "",
+        "channel_model": 2,
+    });
+    v2_socket
+        .send(Message::Text(v2_auth.to_string().into()))
+        .await
+        .unwrap();
+    let welcome = raw_frame(&mut v2_socket).await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    assert_eq!(welcome["uid"], fixture.uid);
+    let members = welcome["snapshot"]["members"].as_array().unwrap();
+    let own = members
+        .iter()
+        .find(|member| member["uid"] == fixture.uid)
+        .unwrap();
+    assert_eq!(own["channel"], "lobby-voice");
+    v2_socket.close(None).await.unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    // Invalid values fail startup with a clear message naming the variable.
+    let output = fixture
+        .command()
+        .arg("serve")
+        .env("YCALL_LEGACY_CLIENTS", "sometimes")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("YCALL_LEGACY_CLIENTS"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("allow") && stderr.contains("deny"),
+        "stderr: {stderr}"
+    );
 }

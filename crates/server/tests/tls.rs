@@ -44,6 +44,7 @@ fn config(database: PathBuf, origin: &str) -> Config {
         media_public: None,
         media_port: 0,
         control_timeout: Duration::from_secs(30),
+        legacy_clients: Default::default(),
     }
 }
 

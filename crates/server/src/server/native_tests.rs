@@ -99,6 +99,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<App>) {
             media_public: None,
             media_port: 0,
             control_timeout: Duration::from_secs(30),
+            legacy_clients: Default::default(),
         },
         store,
     )
@@ -117,9 +118,48 @@ async fn member(app: &Arc<App>) -> (SigningKey, Arc<Session>, mpsc::Receiver<Eve
         .unwrap()
         .uid;
     let channel = app.store.default_channel().await.unwrap();
-    let (session, events) = admit(app, "native test".into(), uid, &channel, None, None, None)
+    let (session, events) =
+        admit_legacy(app, "native test".into(), uid, &channel, None, None, None)
+            .await
+            .unwrap();
+    (key, session, events)
+}
+/// Admit a v2 session directly (the raw-WS tests cover the Auth negotiation).
+/// `voice` mirrors what Auth would have verified and passed to `admit`; `None`
+/// creates the voice-less v2 state.
+async fn v2_member(
+    app: &Arc<App>,
+    voice: Option<&str>,
+) -> (SigningKey, Arc<Session>, mpsc::Receiver<Event>) {
+    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let public = STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes());
+    let uid = app
+        .store
+        .authenticate(public, String::new())
         .await
-        .unwrap();
+        .unwrap()
+        .uid;
+    let (channel, hash) = match voice {
+        Some(channel) => {
+            let hash = check_channel_password(app, channel, String::new())
+                .await
+                .unwrap();
+            (Some(channel.to_owned()), hash)
+        }
+        None => (None, None),
+    };
+    let (session, events) = admit(
+        app,
+        "native v2 test".into(),
+        uid,
+        SessionMode::V2,
+        channel.as_deref(),
+        hash,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     (key, session, events)
 }
 
@@ -566,6 +606,347 @@ async fn native_pending_handshake_cancels_without_waiting_and_text_channels_are_
     .await
     .is_err());
     assert!(owner.voice.lock().await.is_none());
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_v2_no_voice_rejects_voice_and_enabling_controls_without_side_effects() {
+    let (_temp, app) = fixture().await;
+    let (_key, owner, mut events) = v2_member(&app, None).await;
+    assert_eq!(owner.member.read().unwrap().channel, None);
+    assert_eq!(
+        owner.member.read().unwrap().permissions,
+        Permissions::none()
+    );
+    assert!(!owner.speak.load(Ordering::Acquire));
+    let before = owner.transmission.load(Ordering::Acquire);
+    let error = command(
+        &app,
+        &owner,
+        Command::Voice {
+            request: "no-voice".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), NO_VOICE_REJECTED);
+    for (send, receive) in [(true, true), (true, false), (false, true)] {
+        let error = command(
+            &app,
+            &owner,
+            Command::Controls {
+                request: "no-voice-controls".into(),
+                send,
+                receive,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), NO_VOICE_REJECTED, "{send}/{receive}");
+    }
+    // Rejected attempts neither start media nor change the media generation.
+    assert_eq!(owner.transmission.load(Ordering::Acquire), before);
+    assert!(owner.voice.lock().await.is_none());
+    assert!(app.media.routes.lock().unwrap().is_empty());
+    // Disabling controls, VoiceStop, and leave_voice are allowed voice-less.
+    command(
+        &app,
+        &owner,
+        Command::Controls {
+            request: "off".into(),
+            send: false,
+            receive: false,
+        },
+    )
+    .await
+    .unwrap();
+    command(
+        &app,
+        &owner,
+        Command::VoiceStop {
+            request: "stop".into(),
+        },
+    )
+    .await
+    .unwrap();
+    command(
+        &app,
+        &owner,
+        Command::LeaveVoice {
+            request: "leave".into(),
+        },
+    )
+    .await
+    .unwrap();
+    command(
+        &app,
+        &owner,
+        Command::LeaveVoice {
+            request: "leave-again".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(owner.member.read().unwrap().channel, None);
+    assert_eq!(
+        owner.member.read().unwrap().permissions,
+        Permissions::none()
+    );
+    assert!(owner.voice.lock().await.is_none());
+    assert!(app.media.routes.lock().unwrap().is_empty());
+    while let Ok(event) = events.try_recv() {
+        let kind = serde_json::to_value(&event).unwrap()["type"].clone();
+        assert!(
+            kind != "voice_endpoint" && kind != "voice_state",
+            "unexpected media event for a voice-less session: {kind}"
+        );
+    }
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_v2_voice_routes_audio_and_leave_voice_stops_media_and_clears_location() {
+    let (_temp, app) = fixture().await;
+    let (sender_key, sender, mut sender_events) = v2_member(&app, Some("lobby-voice")).await;
+    let (receiver_key, receiver, mut receiver_events) = v2_member(&app, Some("lobby-voice")).await;
+    assert_eq!(
+        sender.member.read().unwrap().channel.as_deref(),
+        Some("lobby-voice")
+    );
+    let mut sender_client = Client::connect(&app, &sender, &mut sender_events, &sender_key).await;
+    let mut receiver_client =
+        Client::connect(&app, &receiver, &mut receiver_events, &receiver_key).await;
+    command(
+        &app,
+        &sender,
+        Command::Controls {
+            request: "open".into(),
+            send: true,
+            receive: true,
+        },
+    )
+    .await
+    .unwrap();
+    sender_client.audio(1, 41).await;
+    let audio = receiver_client.recv().await;
+    assert_eq!(audio[0], AUDIO);
+    assert_eq!(audio[1], sender.member.read().unwrap().slot as u8);
+    assert_eq!(audio[3], CODEC_OPUS);
+    assert_eq!(&audio[audio.len() - 3..], &[0xf8, 0xff, 41]);
+    let first_id = sender_client.cipher.id;
+
+    // VoiceStop stops only media: the v2 voice location remains unchanged.
+    command(
+        &app,
+        &sender,
+        Command::VoiceStop {
+            request: "stop-media".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(sender.voice.lock().await.is_none());
+    assert!(!app.media.routes.lock().unwrap().contains_key(&first_id));
+    assert_eq!(
+        sender.member.read().unwrap().channel.as_deref(),
+        Some("lobby-voice")
+    );
+    assert!(
+        matches!(event(&mut sender_events, "voice_state").await, Event::VoiceState { state, .. } if state == "stopped")
+    );
+    sender_client.send(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).await;
+    assert!(tokio::time::timeout(
+        Duration::from_millis(120),
+        sender_client.socket.recv(&mut [0; MAX_DATAGRAM])
+    )
+    .await
+    .is_err());
+
+    // A new media attempt can start while the location is still held.
+    let mut sender_again = Client::connect(&app, &sender, &mut sender_events, &sender_key).await;
+    let second_id = sender_again.cipher.id;
+    assert_ne!(second_id, first_id);
+    command(
+        &app,
+        &sender,
+        Command::Controls {
+            request: "open-again".into(),
+            send: true,
+            receive: true,
+        },
+    )
+    .await
+    .unwrap();
+    sender_again.audio(2, 42).await;
+    let audio = receiver_client.recv().await;
+    assert_eq!(&audio[audio.len() - 3..], &[0xf8, 0xff, 42]);
+
+    // leave_voice cancels media, clears priority/location/permissions, removes
+    // the route and emits the existing stopped VoiceState event.
+    command(
+        &app,
+        &sender,
+        Command::LeaveVoice {
+            request: "leave".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(sender.voice.lock().await.is_none());
+    assert!(!app.media.routes.lock().unwrap().contains_key(&second_id));
+    assert_eq!(sender.member.read().unwrap().channel, None);
+    assert_eq!(
+        sender.member.read().unwrap().permissions,
+        Permissions::none()
+    );
+    assert!(!sender.speak.load(Ordering::Acquire));
+    assert!(!sender.priority.load(Ordering::Acquire));
+    assert!(
+        matches!(event(&mut sender_events, "voice_state").await, Event::VoiceState { state, .. } if state == "stopped")
+    );
+    sender_again.send(&[PING, 0, 0, 0, 0, 0, 0, 0, 9]).await;
+    assert!(tokio::time::timeout(
+        Duration::from_millis(120),
+        sender_again.socket.recv(&mut [0; MAX_DATAGRAM])
+    )
+    .await
+    .is_err());
+
+    // Idempotent second leave: no duplicate stopped event and no state change.
+    command(
+        &app,
+        &sender,
+        Command::LeaveVoice {
+            request: "leave-again".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut extra_voice_states = 0;
+    while let Ok(event) = sender_events.try_recv() {
+        if matches!(event, Event::VoiceState { .. }) {
+            extra_voice_states += 1;
+        }
+    }
+    assert_eq!(extra_voice_states, 0);
+    assert_eq!(sender.member.read().unwrap().channel, None);
+    assert!(sender.voice.lock().await.is_none());
+    assert!(!app.media.routes.lock().unwrap().contains_key(&second_id));
+
+    // The receiver still has a route until it leaves, then its route dies too.
+    let receiver_id = receiver_client.cipher.id;
+    command(
+        &app,
+        &receiver,
+        Command::LeaveVoice {
+            request: "leave-receiver".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(receiver.voice.lock().await.is_none());
+    assert!(!app.media.routes.lock().unwrap().contains_key(&receiver_id));
+    assert_eq!(receiver.member.read().unwrap().channel, None);
+    assert!(
+        matches!(event(&mut receiver_events, "voice_state").await, Event::VoiceState { state, .. } if state == "stopped")
+    );
+    cleanup(app).await;
+}
+
+#[tokio::test]
+async fn native_v2_pending_handshake_cancels_on_leave_voice_and_can_restart() {
+    let (_temp, app) = fixture().await;
+    let (key, owner, mut events) = v2_member(&app, None).await;
+    let other = app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "other")
+        .unwrap()
+        .id;
+    command(
+        &app,
+        &owner,
+        Command::Join {
+            request: "join-other".into(),
+            channel: other.clone(),
+            password: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.member.read().unwrap().channel.as_deref(),
+        Some(other.as_str())
+    );
+    command(
+        &app,
+        &owner,
+        Command::Voice {
+            request: "pending".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let Event::VoiceEndpoint { voice: first, .. } = event(&mut events, "voice_endpoint").await
+    else {
+        unreachable!()
+    };
+    let first_id = Uuid::parse_str(&first).unwrap();
+    assert!(app.media.routes.lock().unwrap().contains_key(&first_id));
+
+    // leave_voice joins the pending media worker (cancel path) instead of
+    // waiting for its 10 s handshake deadline.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        command(
+            &app,
+            &owner,
+            Command::LeaveVoice {
+                request: "leave".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(app.media.routes.lock().unwrap().is_empty());
+    assert!(owner.voice.lock().await.is_none());
+    assert_eq!(owner.member.read().unwrap().channel, None);
+    assert_eq!(
+        owner.member.read().unwrap().permissions,
+        Permissions::none()
+    );
+    assert!(
+        matches!(event(&mut events, "voice_state").await, Event::VoiceState { state, .. } if state == "stopped")
+    );
+    assert!(!app.media.routes.lock().unwrap().contains_key(&first_id));
+
+    // A fresh join + media start works after the cancelled attempt.
+    command(
+        &app,
+        &owner,
+        Command::Join {
+            request: "join-default".into(),
+            channel: "lobby-voice".into(),
+            password: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.member.read().unwrap().channel.as_deref(),
+        Some("lobby-voice")
+    );
+    let client = Client::connect(&app, &owner, &mut events, &key).await;
+    assert!(app
+        .media
+        .routes
+        .lock()
+        .unwrap()
+        .contains_key(&client.cipher.id));
     cleanup(app).await;
 }
 
