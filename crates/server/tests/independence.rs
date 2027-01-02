@@ -320,6 +320,7 @@ async fn communication_runs_without_id_and_ignores_obsolete_account_configuratio
                 scope: ycall_server::protocol::TextScope::Channel,
                 request: "text".into(),
                 text: "independent communication".into(),
+                channel: None,
             },
         )
         .await;

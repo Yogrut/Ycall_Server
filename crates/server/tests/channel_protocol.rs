@@ -1,4 +1,4 @@
-//! Stage 2 protocol/session-state tests at the raw WebSocket frame level.
+//! Channel-model protocol/session tests at the raw WebSocket frame level.
 //!
 //! Legacy frames are built exactly like `client-chat-c4` sends them (old Auth
 //! shape, no `channel_model`, old command shapes) and the returned raw JSON is
@@ -14,13 +14,13 @@ use futures::{SinkExt, StreamExt};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use ycall_server::{
     config::{Config, LegacyClients},
     identity,
-    permissions::{Capability::*, GroupInput, GroupKind},
+    permissions::{Capability, Capability::*, GroupInput, GroupKind},
     protocol::{
         ChannelKind, ChannelLifetime, ChannelPasswordChange, ChannelUpdate, ManagementCommand,
     },
@@ -35,7 +35,23 @@ const UNSUPPORTED_MODEL: &str = "不支持的频道模型版本";
 const TEXT_JOIN_REJECTED: &str = "文字频道不能加入，请查看该频道";
 const NO_VOICE_REJECTED: &str = "当前未加入语音频道，请先加入语音频道";
 const LEGACY_MODEL_REJECTED: &str = "此连接使用旧版频道模型，请升级客户端后重新连接";
-const V2_TEXT_UNAVAILABLE: &str = "新版频道模型尚未启用文字频道操作";
+const TEXT_VIEW_VOICE_REJECTED: &str = "只能查看文字频道，不能查看语音频道";
+const TEXT_TARGET_UNAVAILABLE: &str = "频道不存在或没有访问权限";
+const TEXT_REQUIRED: &str = "请指定目标频道";
+const TEXT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送文字";
+const ATTACHMENT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送附件";
+const HISTORY_VOICE_REJECTED: &str = "语音频道不支持读取文字历史";
+const TEXT_VIEW_PERMISSION_REJECTED: &str = "没有查看此频道消息的权限";
+const TEXT_READ_PERMISSION_REJECTED: &str = "没有读取此频道消息的权限";
+const TEXT_PASSWORD_REQUIRED: &str = "此频道需要密码，请先查看该频道并输入密码";
+const TEXT_NOT_VIEWING: &str = "当前未查看该频道，请先查看该频道";
+const SERVER_TEXT_CHANNEL_REJECTED: &str = "服务器消息不能指定频道";
+const SERVER_HISTORY_CHANNEL_REJECTED: &str = "服务器历史不能指定频道";
+const TEXT_VIEW_CLEARED_PASSWORD: &str = "频道密码已更改，请重新查看";
+const TEXT_VIEW_CLEARED_DELETED: &str = "频道已删除";
+const TEXT_VIEW_RATE_REJECTED: &str = "切换文字频道过于频繁，请稍后再试";
+const MESSAGE_RATE_REJECTED: &str = "发送过于频繁，请稍后再试";
+const HISTORY_RATE_REJECTED: &str = "历史请求过于频繁，请稍后再试";
 
 fn key() -> (SigningKey, String) {
     let key = SigningKey::random(&mut rand::rngs::OsRng);
@@ -330,6 +346,7 @@ async fn expect_auth_end(
     wait_close(&mut ws).await;
 }
 
+#[derive(Debug)]
 struct Outcome {
     ok: bool,
     message: String,
@@ -1057,6 +1074,37 @@ async fn v2_login_without_default_voice_ignores_text_password_and_legacy_takeove
         .unwrap();
     assert_eq!(voice_channel["is_default_voice"], false);
 
+    // v2 Auth ignores the default text password, but explicit history/view_text
+    // on that protected Text channel still requires unlocking with that password.
+    let history_locked = run_command(
+        &mut ws,
+        json!({"type":"history","request":"default-text-locked","scope":"channel","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(!history_locked.ok);
+    assert_eq!(history_locked.message, TEXT_PASSWORD_REQUIRED);
+    let view_wrong = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"default-text-wrong","channel":"lobby-text","password":"wrong"}),
+    )
+    .await;
+    assert!(!view_wrong.ok);
+    assert_eq!(view_wrong.message, "频道密码不正确");
+    let view_ok = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"default-text-view","channel":"lobby-text","password":"text-secret"}),
+    )
+    .await;
+    assert!(view_ok.ok, "{}", view_ok.message);
+    let history_unlocked = run_command(
+        &mut ws,
+        json!({"type":"history","request":"default-text-unlocked","scope":"channel","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(history_unlocked.ok, "{}", history_unlocked.message);
+    let history_event = event_of(&history_unlocked, "history").expect("default text history");
+    assert_eq!(history_event["channel"], json!("lobby-text"));
+
     // A legacy reconnect with a missing/wrong default-text password fails and
     // leaves the existing v2 voice-less session untouched.
     let (mut failed_ws, legacy_challenge) = connect_challenge(&server).await;
@@ -1079,6 +1127,17 @@ async fn v2_login_without_default_voice_ignores_text_password_and_legacy_takeove
     assert!(
         ping(&mut ws).await,
         "failed reconnect must not disturb old session"
+    );
+    // The failed reconnect also leaves the v2 session's unlock/view intact.
+    let history_after_failed_reconnect = run_command(
+        &mut ws,
+        json!({"type":"history","request":"default-text-after-failed","scope":"channel","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(
+        history_after_failed_reconnect.ok,
+        "{}",
+        history_after_failed_reconnect.message
     );
 
     // Legacy reconnect with the correct password: old v2 state has no voice
@@ -1172,7 +1231,7 @@ async fn v2_server_scope_text_and_history_are_unchanged() {
 }
 
 #[tokio::test]
-async fn v2_join_leave_voice_controls_and_deferred_channel_text_semantics() {
+async fn v2_join_leave_voice_controls_and_explicit_text_view_semantics() {
     let (server, admin) = start_with_admin(LegacyClients::Allow).await;
     let mut admin_ws = login_admin(&server, &admin).await;
     let other = create_channel(
@@ -1208,6 +1267,15 @@ async fn v2_join_leave_voice_controls_and_deferred_channel_text_semantics() {
         json!("lobby-voice")
     );
     assert_v2_snapshot(&welcome["snapshot"], &uid);
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-text-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    assign_channel_group(&mut admin_ws, &uid, &text, Some(writer)).await;
 
     // v2 join to a text channel: exact Chinese business error, before any
     // password prompt, leaving the current voice location untouched.
@@ -1248,19 +1316,78 @@ async fn v2_join_leave_voice_controls_and_deferred_channel_text_semantics() {
         .expect("join snapshot missing");
     assert_v2_snapshot(snapshot, &uid);
 
-    // Stage 2 defers channel-scoped text operations for v2 sessions; none may
-    // silently target the current voice channel.
+    // Stage 3 replaces the stage-2 refusal: view_text is Voice-rejected and
+    // channel-scope text commands need an explicit Text target and a current
+    // text view. Without a channel target the server never falls back to the
+    // voice channel.
     for frame in [
-        json!({"type":"text","request":"text-channel","text":"should not go to voice"}),
-        json!({"type":"text","request":"text-channel-empty","text":""}),
-        json!({"type":"attachment","request":"attachment-channel","file":"missing","text":""}),
-        json!({"type":"history","request":"history-channel","scope":"channel"}),
-        json!({"type":"history","request":"history-channel-bad-limit","scope":"channel","limit":0}),
+        json!({"type":"view_text","request":"view-voice","channel":other}),
+        json!({"type":"view_text","request":"view-missing","channel":"does-not-exist"}),
+        json!({"type":"text","request":"text-no-channel","text":"should not go to voice"}),
+        json!({"type":"history","request":"history-no-channel","scope":"channel"}),
+        json!({"type":"attachment","request":"attachment-no-channel","file":"missing"}),
     ] {
         let outcome = run_command(&mut ws, frame).await;
         assert!(!outcome.ok);
-        assert_eq!(outcome.message, V2_TEXT_UNAVAILABLE);
+        let message = outcome.message.as_str();
+        assert!(
+            matches!(
+                message,
+                TEXT_VIEW_VOICE_REJECTED | "频道不存在或没有访问权限" | "请指定目标频道"
+            ),
+            "unexpected error: {message}"
+        );
     }
+    // The protected Text channel stays locked: channel-scope send before
+    // view_text cannot silently target the voice channel and reports the
+    // missing unlock (the writer group grants Text/AttachFiles).
+    let locked = run_command(
+        &mut ws,
+        json!({"type":"text","request":"text-locked","channel":text,"text":"before view"}),
+    )
+    .await;
+    assert!(!locked.ok);
+    assert_eq!(locked.message, "此频道需要密码，请先查看该频道并输入密码");
+    let wrong = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"view-wrong","channel":text,"password":"wrong"}),
+    )
+    .await;
+    assert!(!wrong.ok);
+    assert_eq!(wrong.message, "频道密码不正确");
+    let viewed = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"view-ok","channel":text,"password":"text-secret"}),
+    )
+    .await;
+    assert!(viewed.ok, "{}", viewed.message);
+    let sent = run_command(
+        &mut ws,
+        json!({"type":"text","request":"text-target","channel":text,"text":"hello target"}),
+    )
+    .await;
+    assert!(sent.ok, "{}", sent.message);
+    assert!(sent
+        .events_of("text")
+        .iter()
+        .any(|event| event["channel"] == json!(text) && event["text"] == "hello target"));
+    let history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"history-target","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let history_event = history
+        .events_of("history")
+        .into_iter()
+        .find(|event| event["request"] == "history-target")
+        .expect("explicit history event missing");
+    assert_eq!(history_event["channel"], json!(text));
+    assert!(history_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["text"] == "hello target"));
 
     let voice_out = run_command(&mut ws, json!({"type":"voice","request":"voice-other"})).await;
     assert!(voice_out.ok, "{}", voice_out.message);
@@ -1295,6 +1422,24 @@ async fn v2_join_leave_voice_controls_and_deferred_channel_text_semantics() {
         })
     );
     assert_eq!(member(snapshot, &uid).unwrap()["priority"], false);
+    // Text view and its unlock are independent of the voice location: leaving
+    // voice keeps the text channel viewable/sendable without re-entering it.
+    let sent_after_leave = run_command(
+        &mut ws,
+        json!({"type":"text","request":"text-after-leave","channel":text,"text":"after leave"}),
+    )
+    .await;
+    assert!(sent_after_leave.ok, "{}", sent_after_leave.message);
+    let again_view = run_command(
+        &mut ws,
+        json!({"type":"view_text","request":"view-again","channel":text}),
+    )
+    .await;
+    assert!(
+        again_view.ok,
+        "already unlocked text channel must not require the password again: {}",
+        again_view.message
+    );
 
     let again = run_command(
         &mut ws,
@@ -2422,15 +2567,25 @@ async fn v2_kick_ends_voice_and_voice_less_sessions_cleanly() {
 }
 
 #[tokio::test]
-async fn command_parser_still_denies_unknown_fields_and_unimplemented_future_commands() {
+async fn command_parser_keeps_strict_fields_and_legacy_target_rejection() {
     let server = start_fresh(LegacyClients::Allow).await;
     let (key, public) = key();
     let (mut ws, welcome) = login_legacy(&server, &key, &public, "shape-legacy").await;
     assert_eq!(welcome["type"], "welcome");
-    // A legacy/non-opted-in session may not smuggle a future channel target
-    // field into the old command shape.
+    // A legacy session may not use the new explicit target field: it parses as
+    // an optional field but is rejected as a business error without closing
+    // the old connection.
+    let legacy_target = run_command(
+        &mut ws,
+        json!({"type":"text","request":"legacy-target","text":"x","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(!legacy_target.ok);
+    assert_eq!(legacy_target.message, LEGACY_MODEL_REJECTED);
+    assert!(ping(&mut ws).await);
+    // A truly unknown field is still a parse-layer error and ends the socket.
     ws.send(Message::Text(
-        json!({"type":"text","request":"future-field","text":"x","channel":"lobby-text"})
+        json!({"type":"text","request":"unknown-field","text":"x","bogus":true})
             .to_string()
             .into(),
     ))
@@ -2441,8 +2596,7 @@ async fn command_parser_still_denies_unknown_fields_and_unimplemented_future_com
     assert_eq!(end["message"], "无效的客户端请求");
     wait_close(&mut ws).await;
 
-    // Stage 3+ commands such as view_text are not accepted yet (no half-new
-    // command surface in stage 2).
+    // Known v2 commands reject unknown fields at the parse layer too.
     let (mut ws2, challenge) = connect_challenge(&server).await;
     let welcome = send_auth(
         &mut ws2,
@@ -2459,19 +2613,49 @@ async fn command_parser_still_denies_unknown_fields_and_unimplemented_future_com
     .await;
     assert_eq!(welcome["type"], "welcome", "{welcome}");
     ws2.send(Message::Text(
-        json!({"type":"view_text","request":"future-command","channel":"lobby-text"})
+        json!({"type":"view_text","request":"bad-fields","channel":"lobby-text","bogus":1})
             .to_string()
             .into(),
     ))
     .await
     .unwrap();
-    let end = until_frame(&mut ws2, "unimplemented-command end", |frame| {
+    let end = until_frame(&mut ws2, "view_text unknown-field end", |frame| {
         frame["type"] == "end"
     })
     .await;
     assert_eq!(end["type"], "end");
     assert_eq!(end["message"], "无效的客户端请求");
     wait_close(&mut ws2).await;
+
+    // An unknown command type is still parsed as an invalid request.
+    let (mut ws3, challenge) = connect_challenge(&server).await;
+    let welcome = send_auth(
+        &mut ws3,
+        &challenge,
+        &server,
+        &key,
+        &public,
+        "shape-v2-2",
+        "",
+        "",
+        false,
+        Some(2),
+    )
+    .await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    ws3.send(Message::Text(
+        json!({"type":"view_presence","request":"unknown-command"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let end = until_frame(&mut ws3, "unknown-command end", |frame| {
+        frame["type"] == "end"
+    })
+    .await;
+    assert_eq!(end["message"], "无效的客户端请求");
+    wait_close(&mut ws3).await;
     server.stop().await;
 }
 
@@ -2674,6 +2858,3360 @@ async fn v2_temporary_voice_channels_are_cleaned_when_last_occupant_is_revoked_o
         .all(|channel| channel.id != kicked_temp && channel.id != revoked_temp));
 
     r_again.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+async fn update_group_caps(
+    admin: &mut Socket,
+    server: &TestServer,
+    name: &str,
+    kind: GroupKind,
+    capabilities: Vec<Capability>,
+) {
+    let id = group_id(server, name).await;
+    manage_ok(
+        admin,
+        ManagementCommand::SaveGroup {
+            config: GroupInput {
+                id: Some(id),
+                kind,
+                name: name.into(),
+                capabilities,
+                assignable: vec![],
+            },
+        },
+    )
+    .await;
+}
+
+async fn upload_draft(
+    server: &TestServer,
+    token: &str,
+    channel: &str,
+    filename: &str,
+    body: &[u8],
+) -> Value {
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/api/ycall/attachments/{channel}/{filename}",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(token)
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "draft upload failed {status}: {value}");
+    value
+}
+
+async fn upload_channel_file(
+    server: &TestServer,
+    token: &str,
+    channel: &str,
+    filename: &str,
+    body: &[u8],
+) -> Value {
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/api/ycall/files/{channel}/{filename}",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(token)
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    assert!(
+        status.is_success(),
+        "channel upload failed {status}: {value}"
+    );
+    value
+}
+
+async fn delete_channel_file(server: &TestServer, token: &str, channel: &str, id: &str) {
+    let response = reqwest::Client::new()
+        .delete(format!(
+            "{}/api/ycall/files/{channel}/{id}",
+            server.audience
+        ))
+        .header("origin", &server.audience)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "channel file delete failed"
+    );
+}
+
+async fn frames_for(ws: &mut Socket, duration: Duration) -> Vec<Value> {
+    let deadline = Instant::now() + duration;
+    let mut frames = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, next_frame(ws)).await {
+            Ok(frame) => frames.push(frame),
+            Err(_) => break,
+        }
+    }
+    frames
+}
+
+async fn drain_frames(ws: &mut Socket) {
+    let _ = frames_for(ws, Duration::from_millis(140)).await;
+}
+
+async fn wait_reconnect_notice(ws: &mut Socket) {
+    let _ = until_frame(ws, "reconnect notice", |frame| {
+        frame["type"] == "notice"
+            && frame["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("重新连接"))
+    })
+    .await;
+}
+
+async fn assert_no_reconnect_notice(ws: &mut Socket) {
+    let frames = frames_for(ws, Duration::from_millis(260)).await;
+    assert!(
+        !frames.iter().any(|frame| {
+            frame["type"] == "notice"
+                && frame["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("重新连接"))
+        }),
+        "unexpected reconnect notice: {frames:?}"
+    );
+}
+
+async fn wait_text_view_cleared(ws: &mut Socket, channel: &str, reason: &str) -> Value {
+    until_frame(ws, "text_view_cleared", |frame| {
+        frame["type"] == "text_view_cleared"
+            && frame["channel"] == json!(channel)
+            && frame["reason"] == json!(reason)
+    })
+    .await
+}
+
+async fn assert_no_frames_of_type(ws: &mut Socket, kind: &str) {
+    let frames = frames_for(ws, Duration::from_millis(220)).await;
+    assert!(
+        !frames.iter().any(|frame| frame["type"] == kind),
+        "unexpected {kind} frames: {frames:?}"
+    );
+}
+
+fn event_of<'a>(outcome: &'a Outcome, kind: &str) -> Option<&'a Value> {
+    outcome.events.iter().find(|event| event["type"] == kind)
+}
+
+fn password_update(id: &str, name: &str, password: Option<&str>) -> ChannelUpdate {
+    password_update_with_lifetime(id, name, ChannelLifetime::Permanent, password)
+}
+
+fn password_update_with_lifetime(
+    id: &str,
+    name: &str,
+    lifetime: ChannelLifetime,
+    password: Option<&str>,
+) -> ChannelUpdate {
+    ChannelUpdate {
+        audio_bitrate: None,
+        description: None,
+        id: Some(id.into()),
+        name: name.into(),
+        kind: ChannelKind::Text,
+        lifetime,
+        after: None,
+        password: match password {
+            Some(value) => ChannelPasswordChange::Set {
+                value: value.into(),
+            },
+            None => ChannelPasswordChange::Clear,
+        },
+        make_default: false,
+    }
+}
+
+#[tokio::test]
+async fn v2_view_text_password_unlock_switches_and_clear_rules() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-unlock-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-unlock-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t3 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-unlock-three",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: t1.clone(),
+            password: Some("p1".into()),
+        },
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: t3.clone(),
+            password: Some("q1".into()),
+        },
+    )
+    .await;
+
+    // User A: wrong passwords never change the existing view; a successful
+    // unlock survives switching views; password Set (both management paths)
+    // clears view+unlock and sends text_view_cleared; Clear keeps the view.
+    let (a_key, a_public) = key();
+    let a_uid = uid_of(&a_public);
+    server
+        .app
+        .store
+        .authenticate(a_public.clone(), String::new())
+        .await
+        .unwrap();
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-unlock-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    assign_channel_group(&mut admin_ws, &a_uid, &t1, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &a_uid, &t2, Some(writer.clone())).await;
+    let (mut a_ws, _a_welcome) = login_v2(&server, &a_key, &a_public, "v2-unlock-A").await;
+
+    let wrong = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-wrong","channel":t1,"password":"nope"}),
+    )
+    .await;
+    assert!(!wrong.ok);
+    assert_eq!(wrong.message, "频道密码不正确");
+    let first = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-first","channel":t1,"password":"p1"}),
+    )
+    .await;
+    assert!(first.ok, "{}", first.message);
+    // Switching to t2 preserves t1's unlock; switching back needs no password.
+    let switched = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-t2","channel":t2}),
+    )
+    .await;
+    assert!(switched.ok, "{}", switched.message);
+    let t2_sent = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-t2-send","channel":t2,"text":"on t2"}),
+    )
+    .await;
+    assert!(t2_sent.ok, "{}", t2_sent.message);
+    // A wrong password on another protected channel (t3 is not unlocked) must
+    // not clear the current t2 view.
+    let wrong_again = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-wrong-again","channel":t3,"password":"bad"}),
+    )
+    .await;
+    assert!(!wrong_again.ok);
+    assert_eq!(wrong_again.message, "频道密码不正确");
+    let still_t2 = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-still-t2","channel":t2,"text":"still t2"}),
+    )
+    .await;
+    assert!(still_t2.ok, "{}", still_t2.message);
+    let back = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-back","channel":t1}),
+    )
+    .await;
+    assert!(
+        back.ok,
+        "t1 was unlocked earlier and must not ask for the password again: {}",
+        back.message
+    );
+
+    // ChannelPassword Clear keeps A viewing t1 and removes the unlock; sending
+    // works immediately while protected.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: t1.clone(),
+            password: None,
+        },
+    )
+    .await;
+    let sent = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-clear-send","channel":t1,"text":"after clear"}),
+    )
+    .await;
+    assert!(sent.ok, "{}", sent.message);
+
+    // ChannelPassword Set clears A's view and unlock and notifies.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: t1.clone(),
+            password: Some("p2".into()),
+        },
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut a_ws, &t1, TEXT_VIEW_CLEARED_PASSWORD).await;
+    let after_set = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-after-set","channel":t1,"text":"blocked"}),
+    )
+    .await;
+    assert!(!after_set.ok);
+    assert_eq!(after_set.message, TEXT_PASSWORD_REQUIRED);
+    let old_pw = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-old-pw","channel":t1,"password":"p1"}),
+    )
+    .await;
+    assert!(!old_pw.ok);
+    assert_eq!(old_pw.message, "频道密码不正确");
+    let new_pw = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-new-pw","channel":t1,"password":"p2"}),
+    )
+    .await;
+    assert!(new_pw.ok, "{}", new_pw.message);
+
+    // ConfigureChannel Set has the same revocation contract, and Clear keeps
+    // the current view.
+    let name = server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|channel| channel.id == t1)
+        .unwrap()
+        .name;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ConfigureChannel {
+            config: password_update(&t1, &name, Some("p3")),
+        },
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut a_ws, &t1, TEXT_VIEW_CLEARED_PASSWORD).await;
+    let old_pw2 = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-old-pw2","channel":t1,"password":"p2"}),
+    )
+    .await;
+    assert!(!old_pw2.ok);
+    assert_eq!(old_pw2.message, "频道密码不正确");
+    let new_pw2 = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-new-pw2","channel":t1,"password":"p3"}),
+    )
+    .await;
+    assert!(new_pw2.ok, "{}", new_pw2.message);
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ConfigureChannel {
+            config: password_update(&t1, &name, None),
+        },
+    )
+    .await;
+    let sent_after_configure_clear = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-configure-clear","channel":t1,"text":"kept view"}),
+    )
+    .await;
+    assert!(
+        sent_after_configure_clear.ok,
+        "{}",
+        sent_after_configure_clear.message
+    );
+
+    // User B: unview_text keeps unlocks. B views protected t1 (set p1 again),
+    // unviews it, and can view it again without a password.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: t1.clone(),
+            password: Some("p1".into()),
+        },
+    )
+    .await;
+    let (b_key, b_public) = key();
+    let (mut b_ws, _) = login_v2(&server, &b_key, &b_public, "v2-unlock-B").await;
+    let b_uid = uid_of(&b_public);
+    assign_channel_group(&mut admin_ws, &b_uid, &t1, Some(writer)).await;
+    let b_view = run_command(
+        &mut b_ws,
+        json!({"type":"view_text","request":"b-view","channel":t1,"password":"p1"}),
+    )
+    .await;
+    assert!(b_view.ok, "{}", b_view.message);
+    let b_unview = run_command(
+        &mut b_ws,
+        json!({"type":"unview_text","request":"b-unview"}),
+    )
+    .await;
+    assert!(b_unview.ok, "{}", b_unview.message);
+    assert!(b_unview
+        .events
+        .iter()
+        .all(|event| event["type"] != "text_view_cleared" && event["type"] != "snapshot"));
+    let b_view_again = run_command(
+        &mut b_ws,
+        json!({"type":"view_text","request":"b-view-again","channel":t1}),
+    )
+    .await;
+    assert!(
+        b_view_again.ok,
+        "unview_text must keep unlocks: {}",
+        b_view_again.message
+    );
+
+    b_ws.close(None).await.unwrap();
+    a_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_view_text_requires_target_permissions_and_enforces_password_for_admins() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: "lobby-text".into(),
+            password: Some("default-text-pass".into()),
+        },
+    )
+    .await;
+
+    // Different capability profiles: none, View only, View+Read (no Subscribe),
+    // and View+Subscribe (no Read). All are voice-less (no JoinVoice) so
+    // channel revocation never drives a voice disconnect.
+    let profiles = [
+        ("view-none", vec![]),
+        ("view-only", vec![ViewChannel]),
+        (
+            "view-read-no-sub",
+            vec![ViewChannel, ReadMessages, ListFiles],
+        ),
+        ("view-sub-no-read", vec![ViewChannel, Subscribe]),
+    ];
+    let mut sockets = Vec::new();
+    for (index, (name, caps)) in profiles.into_iter().enumerate() {
+        let (key, public) = key();
+        let uid = uid_of(&public);
+        server
+            .app
+            .store
+            .authenticate(public.clone(), String::new())
+            .await
+            .unwrap();
+        let group = create_group(&server, &mut admin_ws, name, GroupKind::Server, caps).await;
+        assign_server_groups(&mut admin_ws, &uid, vec![group]).await;
+        let (ws, welcome) = login_v2(&server, &key, &public, &format!("v2-{name}")).await;
+        assert_eq!(welcome["type"], "welcome", "{welcome}");
+        assert_eq!(
+            member(&welcome["snapshot"], &uid).unwrap()["channel"],
+            Value::Null,
+            "{name} must log in voice-less"
+        );
+        sockets.push((index, ws));
+    }
+    let mut sockets: Vec<Socket> = sockets.into_iter().map(|(_, ws)| ws).collect();
+    // 0: no View -> uniform unavailable for both text and voice/existing targets.
+    for target in ["lobby-text", "lobby-voice", "does-not-exist"] {
+        let outcome = run_command(
+            &mut sockets[0],
+            json!({"type":"view_text","request":"none-view","channel":target}),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.message, TEXT_TARGET_UNAVAILABLE, "{target}");
+    }
+    // 1: View only can distinguish a Voice target, but lacks Subscribe+Read.
+    let voice = run_command(
+        &mut sockets[1],
+        json!({"type":"view_text","request":"view-voice","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(!voice.ok);
+    assert_eq!(voice.message, TEXT_VIEW_VOICE_REJECTED);
+    let missing_caps = run_command(
+        &mut sockets[1],
+        json!({"type":"view_text","request":"view-text","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(!missing_caps.ok);
+    assert_eq!(missing_caps.message, TEXT_VIEW_PERMISSION_REJECTED);
+    // 2/3: each missing one of Subscribe/ReadMessages is rejected.
+    for socket in sockets[2..=3].iter_mut() {
+        let outcome = run_command(
+            socket,
+            json!({"type":"view_text","request":"view-incomplete","channel":"lobby-text"}),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.message, TEXT_VIEW_PERMISSION_REJECTED);
+    }
+
+    // Administrators bypass capabilities but not target type or password rules.
+    let admin_voice = run_command(
+        &mut admin_ws,
+        json!({"type":"view_text","request":"admin-voice","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(!admin_voice.ok);
+    assert_eq!(admin_voice.message, TEXT_VIEW_VOICE_REJECTED);
+    let admin_missing = run_command(
+        &mut admin_ws,
+        json!({"type":"view_text","request":"admin-missing","channel":"missing-text"}),
+    )
+    .await;
+    assert!(!admin_missing.ok);
+    assert_eq!(admin_missing.message, TEXT_TARGET_UNAVAILABLE);
+    let admin_no_pw = run_command(
+        &mut admin_ws,
+        json!({"type":"view_text","request":"admin-no-pw","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(!admin_no_pw.ok);
+    assert_eq!(admin_no_pw.message, "频道密码不正确");
+    let admin_ok = run_command(
+        &mut admin_ws,
+        json!({"type":"view_text","request":"admin-ok","channel":"lobby-text","password":"default-text-pass"}),
+    )
+    .await;
+    assert!(admin_ok.ok, "{}", admin_ok.message);
+
+    for mut ws in sockets {
+        ws.close(None).await.unwrap();
+    }
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_explicit_targets_require_text_channel_current_view_and_server_scope_pairing() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-target-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-target-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let voice = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-target-voice",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let (user_key, user_public) = key();
+    let user_uid = uid_of(&user_public);
+    server
+        .app
+        .store
+        .authenticate(user_public.clone(), String::new())
+        .await
+        .unwrap();
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-target-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    assign_channel_group(&mut admin_ws, &user_uid, &t1, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &user_uid, &t2, Some(writer)).await;
+    let (mut ws, _) = login_v2(&server, &user_key, &user_public, "v2-target").await;
+
+    // Missing targets and server-scope/channel pairing are business errors.
+    for (frame, expected) in [
+        (
+            json!({"type":"text","request":"no-channel","text":"x"}),
+            TEXT_REQUIRED,
+        ),
+        (
+            json!({"type":"attachment","request":"no-channel","file":"missing"}),
+            TEXT_REQUIRED,
+        ),
+        (
+            json!({"type":"history","request":"no-channel","scope":"channel"}),
+            TEXT_REQUIRED,
+        ),
+        (
+            json!({"type":"text","request":"server-with-channel","scope":"server","channel":t1,"text":"x"}),
+            SERVER_TEXT_CHANNEL_REJECTED,
+        ),
+        (
+            json!({"type":"history","request":"server-with-channel","scope":"server","channel":t1}),
+            SERVER_HISTORY_CHANNEL_REJECTED,
+        ),
+        (
+            json!({"type":"text","request":"missing-target","channel":"missing","text":"x"}),
+            TEXT_TARGET_UNAVAILABLE,
+        ),
+        (
+            json!({"type":"attachment","request":"missing-target","channel":"missing","file":"missing"}),
+            TEXT_TARGET_UNAVAILABLE,
+        ),
+        (
+            json!({"type":"history","request":"missing-target","scope":"channel","channel":"missing"}),
+            TEXT_TARGET_UNAVAILABLE,
+        ),
+        (
+            json!({"type":"text","request":"voice-target","channel":voice,"text":"x"}),
+            TEXT_SEND_VOICE_REJECTED,
+        ),
+        (
+            json!({"type":"attachment","request":"voice-target","channel":voice,"file":"missing"}),
+            ATTACHMENT_SEND_VOICE_REJECTED,
+        ),
+        (
+            json!({"type":"history","request":"voice-target","scope":"channel","channel":voice}),
+            HISTORY_VOICE_REJECTED,
+        ),
+    ] {
+        let outcome = run_command(&mut ws, frame).await;
+        assert!(!outcome.ok, "{expected}: {outcome:?}");
+        assert_eq!(outcome.message, expected);
+    }
+    // Sending (text or attachment) requires viewing the unprotected target...
+    for frame in [
+        json!({"type":"text","request":"not-viewing-text","channel":t1,"text":"x"}),
+        json!({"type":"attachment","request":"not-viewing-attachment","channel":t1,"file":"missing"}),
+    ] {
+        let outcome = run_command(&mut ws, frame).await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.message, TEXT_NOT_VIEWING);
+    }
+    // ...while explicit-target history is an on-demand target-authenticated
+    // read (plan matrix) and works without a current view.
+    let no_view_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"history-no-view","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(no_view_history.ok, "{}", no_view_history.message);
+    let history_event = event_of(&no_view_history, "history")
+        .expect("channel history event for non-viewer")
+        .clone();
+    assert_eq!(history_event["channel"], json!(t1));
+    assert!(history_event["messages"].as_array().unwrap().is_empty());
+
+    // View t1, send two messages, then unview and prove history still reads
+    // the explicit target while a text send requires the view again.
+    assert!(
+        run_command(
+            &mut ws,
+            json!({"type":"view_text","request":"view-t1","channel":t1})
+        )
+        .await
+        .ok
+    );
+    for (request, text) in [("m1", "m1 on t1"), ("m2", "m2 on t1")] {
+        let sent = run_command(
+            &mut ws,
+            json!({"type":"text","request":request,"channel":t1,"text":text}),
+        )
+        .await;
+        assert!(sent.ok, "{}", sent.message);
+    }
+    // Joining a voice channel changes only the voice location; text_view and
+    // explicit-target sends remain available.
+    let joined_voice = run_command(
+        &mut ws,
+        json!({"type":"join","request":"join-target-voice","channel":voice}),
+    )
+    .await;
+    assert!(joined_voice.ok, "{}", joined_voice.message);
+    let sent_in_voice = run_command(
+        &mut ws,
+        json!({"type":"text","request":"while-in-voice","channel":t1,"text":"while in voice"}),
+    )
+    .await;
+    assert!(sent_in_voice.ok, "{}", sent_in_voice.message);
+    let unview = run_command(&mut ws, json!({"type":"unview_text","request":"unview-t1"})).await;
+    assert!(unview.ok, "{}", unview.message);
+    let unview_again = run_command(
+        &mut ws,
+        json!({"type":"unview_text","request":"unview-t1-again"}),
+    )
+    .await;
+    assert!(unview_again.ok, "{}", unview_again.message);
+    let after_unview = run_command(
+        &mut ws,
+        json!({"type":"text","request":"after-unview","channel":t1,"text":"blocked"}),
+    )
+    .await;
+    assert!(!after_unview.ok);
+    assert_eq!(after_unview.message, TEXT_NOT_VIEWING);
+    let t1_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"t1-history","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(t1_history.ok, "{}", t1_history.message);
+    let t1_history_event = event_of(&t1_history, "history")
+        .expect("t1 history event")
+        .clone();
+    assert_eq!(t1_history_event["channel"], json!(t1));
+    let t1_texts: Vec<&str> = t1_history_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["text"].as_str())
+        .collect();
+    assert_eq!(t1_texts, vec!["while in voice", "m2 on t1", "m1 on t1"]);
+
+    // A cursor is bound to scope+target: a t1 cursor cannot be replayed on t2.
+    let page = run_command(
+        &mut ws,
+        json!({"type":"history","request":"t1-page","scope":"channel","channel":t1,"limit":1}),
+    )
+    .await;
+    assert!(page.ok, "{}", page.message);
+    let cursor = event_of(&page, "history").expect("page event")["next"]
+        .as_str()
+        .expect("pagination cursor")
+        .to_owned();
+    let wrong_target = run_command(
+        &mut ws,
+        json!({"type":"history","request":"wrong-cursor","scope":"channel","channel":t2,"before":cursor}),
+    )
+    .await;
+    assert!(!wrong_target.ok);
+    assert_eq!(wrong_target.message, "历史游标无效");
+
+    // View t2, send there, and prove t1/t2 messages and audiences stay isolated.
+    assert!(
+        run_command(
+            &mut ws,
+            json!({"type":"view_text","request":"view-t2","channel":t2})
+        )
+        .await
+        .ok
+    );
+    let t2_sent = run_command(
+        &mut ws,
+        json!({"type":"text","request":"t2-send","channel":t2,"text":"m3 on t2"}),
+    )
+    .await;
+    assert!(t2_sent.ok, "{}", t2_sent.message);
+    let t2_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"t2-history","scope":"channel","channel":t2}),
+    )
+    .await;
+    assert!(t2_history.ok, "{}", t2_history.message);
+    let t2_history_event = event_of(&t2_history, "history")
+        .expect("t2 history event")
+        .clone();
+    let t2_texts: Vec<&str> = t2_history_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["text"].as_str())
+        .collect();
+    assert_eq!(t2_texts, vec!["m3 on t2"]);
+    let t1_not_current = run_command(
+        &mut ws,
+        json!({"type":"text","request":"t1-while-viewing-t2","channel":t1,"text":"blocked"}),
+    )
+    .await;
+    assert!(!t1_not_current.ok);
+    assert_eq!(t1_not_current.message, TEXT_NOT_VIEWING);
+
+    // Server-scope history stays channel-less and does not expose channel
+    // messages; it is usable without text_view.
+    let server_history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"server-history","scope":"server"}),
+    )
+    .await;
+    assert!(server_history.ok, "{}", server_history.message);
+    let server_event = event_of(&server_history, "history")
+        .expect("server history event")
+        .clone();
+    assert_eq!(server_event["channel"], Value::Null);
+    assert!(server_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|message| message["text"]
+            .as_str()
+            .is_none_or(|text| !text.contains(" on t"))));
+
+    ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_explicit_target_permissions_are_checked_against_the_target() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-perm-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let group_text = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-perm-text-only",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+    let group_attach = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-perm-attach-only",
+        GroupKind::Channel,
+        vec![AttachFiles],
+    )
+    .await;
+    let group_text_attach = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-perm-text-attach",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    let group_no_read = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-perm-no-read",
+        GroupKind::Server,
+        vec![ViewChannel, Subscribe],
+    )
+    .await;
+    let group_no_view = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-perm-no-view",
+        GroupKind::Server,
+        vec![Subscribe, ReadMessages],
+    )
+    .await;
+
+    async fn v2_user(
+        server: &TestServer,
+        admin_ws: &mut Socket,
+        name: &str,
+        server_group: Option<String>,
+        channel_group: Option<String>,
+        channel: &str,
+    ) -> Socket {
+        let (key, public) = key();
+        let uid = uid_of(&public);
+        server
+            .app
+            .store
+            .authenticate(public.clone(), String::new())
+            .await
+            .unwrap();
+        if let Some(group) = server_group {
+            assign_server_groups(admin_ws, &uid, vec![group]).await;
+        }
+        if let Some(group) = channel_group {
+            assign_channel_group(admin_ws, &uid, channel, Some(group)).await;
+        }
+        let (ws, welcome) = login_v2(server, &key, &public, name).await;
+        assert_eq!(welcome["type"], "welcome", "{welcome}");
+        ws
+    }
+
+    // Q: default guest, views the target but has neither Text nor AttachFiles.
+    let mut q = v2_user(&server, &mut admin_ws, "perm-Q", None, None, &text).await;
+    let q_view = run_command(
+        &mut q,
+        json!({"type":"view_text","request":"q-view","channel":text}),
+    )
+    .await;
+    assert!(q_view.ok, "{}", q_view.message);
+    let q_text = run_command(
+        &mut q,
+        json!({"type":"text","request":"q-text","channel":text,"text":"nope"}),
+    )
+    .await;
+    assert!(!q_text.ok);
+    assert_eq!(q_text.message, "没有发送频道消息的权限");
+    let q_attach = run_command(
+        &mut q,
+        json!({"type":"attachment","request":"q-attach","channel":text,"file":"missing"}),
+    )
+    .await;
+    assert!(!q_attach.ok);
+    assert_eq!(q_attach.message, "没有发送消息的权限，请管理员授权");
+    let q_history = run_command(
+        &mut q,
+        json!({"type":"history","request":"q-history","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(q_history.ok, "{}", q_history.message);
+
+    // P: Text only — channel text works, attachment lacks AttachFiles.
+    let mut p = v2_user(
+        &server,
+        &mut admin_ws,
+        "perm-P",
+        None,
+        Some(group_text),
+        &text,
+    )
+    .await;
+    assert!(
+        run_command(
+            &mut p,
+            json!({"type":"view_text","request":"p-view","channel":text})
+        )
+        .await
+        .ok
+    );
+    let p_text = run_command(
+        &mut p,
+        json!({"type":"text","request":"p-text","channel":text,"text":"allowed"}),
+    )
+    .await;
+    assert!(p_text.ok, "{}", p_text.message);
+    let p_attach = run_command(
+        &mut p,
+        json!({"type":"attachment","request":"p-attach","channel":text,"file":"missing"}),
+    )
+    .await;
+    assert!(!p_attach.ok);
+    assert_eq!(p_attach.message, "没有发送附件的权限，请管理员授权");
+
+    // A: AttachFiles only — Text is still required first for attachment publish.
+    let mut attach_only = v2_user(
+        &server,
+        &mut admin_ws,
+        "perm-A",
+        None,
+        Some(group_attach),
+        &text,
+    )
+    .await;
+    assert!(
+        run_command(
+            &mut attach_only,
+            json!({"type":"view_text","request":"a-view","channel":text})
+        )
+        .await
+        .ok
+    );
+    let a_text = run_command(
+        &mut attach_only,
+        json!({"type":"text","request":"a-text","channel":text,"text":"nope"}),
+    )
+    .await;
+    assert!(!a_text.ok);
+    assert_eq!(a_text.message, "没有发送频道消息的权限");
+    let a_attach = run_command(
+        &mut attach_only,
+        json!({"type":"attachment","request":"a-attach","channel":text,"file":"missing"}),
+    )
+    .await;
+    assert!(!a_attach.ok);
+    assert_eq!(a_attach.message, "没有发送消息的权限，请管理员授权");
+
+    // R: View+Subscribe but no ReadMessages; channel group adds Text/AttachFiles.
+    // Type is checked before per-target capabilities, and history reports the
+    // missing read capability on the target.
+    let mut no_read = v2_user(
+        &server,
+        &mut admin_ws,
+        "perm-R",
+        Some(group_no_read),
+        Some(group_text_attach.clone()),
+        &text,
+    )
+    .await;
+    for (frame, expected) in [
+        (
+            json!({"type":"view_text","request":"r-view","channel":text}),
+            TEXT_VIEW_PERMISSION_REJECTED,
+        ),
+        (
+            json!({"type":"text","request":"r-text","channel":text,"text":"x"}),
+            TEXT_VIEW_PERMISSION_REJECTED,
+        ),
+        (
+            json!({"type":"attachment","request":"r-attach","channel":text,"file":"missing"}),
+            TEXT_VIEW_PERMISSION_REJECTED,
+        ),
+        (
+            json!({"type":"history","request":"r-history","scope":"channel","channel":text}),
+            TEXT_READ_PERMISSION_REJECTED,
+        ),
+        (
+            json!({"type":"view_text","request":"r-voice","channel":"lobby-voice"}),
+            TEXT_VIEW_VOICE_REJECTED,
+        ),
+        (
+            json!({"type":"text","request":"r-voice","channel":"lobby-voice","text":"x"}),
+            TEXT_SEND_VOICE_REJECTED,
+        ),
+        (
+            json!({"type":"attachment","request":"r-voice","channel":"lobby-voice","file":"missing"}),
+            ATTACHMENT_SEND_VOICE_REJECTED,
+        ),
+        (
+            json!({"type":"history","request":"r-voice","scope":"channel","channel":"lobby-voice"}),
+            HISTORY_VOICE_REJECTED,
+        ),
+    ] {
+        let outcome = run_command(&mut no_read, frame).await;
+        assert!(!outcome.ok, "{expected}: {outcome:?}");
+        assert_eq!(outcome.message, expected);
+    }
+
+    // H: no ViewChannel anywhere (even with channel-group Text/AttachFiles):
+    // every explicit target operation uses the uniform unavailable response.
+    let mut no_view = v2_user(
+        &server,
+        &mut admin_ws,
+        "perm-H",
+        Some(group_no_view),
+        Some(group_text_attach),
+        &text,
+    )
+    .await;
+    for frame in [
+        json!({"type":"view_text","request":"h-view","channel":text}),
+        json!({"type":"text","request":"h-text","channel":text,"text":"x"}),
+        json!({"type":"attachment","request":"h-attach","channel":text,"file":"missing"}),
+        json!({"type":"history","request":"h-history","scope":"channel","channel":text}),
+    ] {
+        let outcome = run_command(&mut no_view, frame).await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.message, TEXT_TARGET_UNAVAILABLE);
+    }
+
+    for mut ws in [q, p, attach_only, no_read, no_view] {
+        ws.close(None).await.unwrap();
+    }
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_channel_events_follow_text_view_audience_with_legacy_union_and_server_broadcast() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-audience-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-audience-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-audience-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    let legacy_writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-audience-legacy-writer",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+
+    // All v2 users are in the same default voice room to prove fan-out follows
+    // text views rather than voice occupancy.
+    let (a_key, a_public) = key();
+    let a_uid = uid_of(&a_public);
+    let (b_key, b_public) = key();
+    let b_uid = uid_of(&b_public);
+    let (c_key, c_public) = key();
+    let c_uid = uid_of(&c_public);
+    let (l_key, l_public) = key();
+    let l_uid = uid_of(&l_public);
+    for public in [&a_public, &b_public, &c_public, &l_public] {
+        server
+            .app
+            .store
+            .authenticate(public.to_string(), String::new())
+            .await
+            .unwrap();
+    }
+    assign_channel_group(&mut admin_ws, &a_uid, &t1, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &b_uid, &t2, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &b_uid, &t1, Some(writer)).await;
+    assign_channel_group(&mut admin_ws, &l_uid, &t1, Some(legacy_writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &l_uid, &t2, Some(legacy_writer)).await;
+
+    let (mut a_ws, a_welcome) = login_v2(&server, &a_key, &a_public, "aud-A").await;
+    let (mut b_ws, b_welcome) = login_v2(&server, &b_key, &b_public, "aud-B").await;
+    let (mut d_ws, d_welcome) = login_v2(&server, &c_key, &c_public, "aud-D").await;
+    let (mut l_ws, l_welcome) = login_legacy(&server, &l_key, &l_public, "aud-L").await;
+    assert_eq!(a_welcome["type"], "welcome");
+    assert_eq!(b_welcome["type"], "welcome");
+    assert_eq!(d_welcome["type"], "welcome");
+    assert_eq!(l_welcome["type"], "welcome");
+    assert_eq!(
+        member(&a_welcome["snapshot"], &a_uid).unwrap()["channel"],
+        json!("lobby-voice")
+    );
+    assert_eq!(
+        member(&b_welcome["snapshot"], &b_uid).unwrap()["channel"],
+        json!("lobby-voice")
+    );
+    assert_eq!(
+        member(&d_welcome["snapshot"], &c_uid).unwrap()["channel"],
+        json!("lobby-voice")
+    );
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-view","channel":t1})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-view","channel":t2})
+        )
+        .await
+        .ok
+    );
+    // D (aud-D) intentionally views no text channel.
+    let l_joined = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-join","channel":t1}),
+    )
+    .await;
+    assert!(l_joined.ok, "{}", l_joined.message);
+    for ws in [&mut a_ws, &mut b_ws, &mut d_ws, &mut l_ws, &mut admin_ws] {
+        drain_frames(ws).await;
+    }
+
+    // A on t1 only reaches A (its own echo) and legacy L (current channel t1),
+    // not B viewing t2 nor D who views nothing — even though all are in the
+    // same voice room.
+    let a_sent = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-send","channel":t1,"text":"from A on t1"}),
+    )
+    .await;
+    assert!(a_sent.ok, "{}", a_sent.message);
+    assert!(event_of(&a_sent, "text")
+        .is_some_and(|event| event["channel"] == json!(t1) && event["text"] == "from A on t1"));
+    let l_got = until_frame(&mut l_ws, "legacy t1 text", |frame| {
+        frame["type"] == "text" && frame["text"] == "from A on t1"
+    })
+    .await;
+    assert_eq!(l_got["channel"], json!(t1));
+    assert_no_frames_of_type(&mut b_ws, "text").await;
+    assert_no_frames_of_type(&mut d_ws, "text").await;
+
+    // B on t2 reaches only B; A (t1), D (none), and L (legacy current t1) do
+    // not receive it.
+    let b_sent = run_command(
+        &mut b_ws,
+        json!({"type":"text","request":"b-send","channel":t2,"text":"from B on t2"}),
+    )
+    .await;
+    assert!(b_sent.ok, "{}", b_sent.message);
+    assert!(event_of(&b_sent, "text")
+        .is_some_and(|event| event["channel"] == json!(t2) && event["text"] == "from B on t2"));
+    assert_no_frames_of_type(&mut a_ws, "text").await;
+    assert_no_frames_of_type(&mut d_ws, "text").await;
+    assert_no_frames_of_type(&mut l_ws, "text").await;
+
+    // Legacy sender in t1 reaches v2 A (viewing t1) and its own legacy echo,
+    // but not B viewing t2 nor D.
+    let l_sent = run_command(
+        &mut l_ws,
+        json!({"type":"text","request":"l-send","text":"from legacy on t1"}),
+    )
+    .await;
+    assert!(l_sent.ok, "{}", l_sent.message);
+    assert!(event_of(&l_sent, "text").is_some_and(|event| {
+        event["channel"] == json!(t1) && event["text"] == "from legacy on t1"
+    }));
+    let a_got_legacy = until_frame(&mut a_ws, "v2 viewer gets legacy t1 text", |frame| {
+        frame["type"] == "text" && frame["text"] == "from legacy on t1"
+    })
+    .await;
+    assert_eq!(a_got_legacy["channel"], json!(t1));
+    assert_no_frames_of_type(&mut b_ws, "text").await;
+    assert_no_frames_of_type(&mut d_ws, "text").await;
+
+    // View switch moves the realtime subscription: B switches from t2 to t1
+    // and now receives A's t1 message; after unview_text B stops receiving.
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-view-t1","channel":t1})
+        )
+        .await
+        .ok
+    );
+    let a_second = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-send-2","channel":t1,"text":"after B switched"}),
+    )
+    .await;
+    assert!(a_second.ok, "{}", a_second.message);
+    let b_got = until_frame(&mut b_ws, "B receives after switch", |frame| {
+        frame["type"] == "text" && frame["text"] == "after B switched"
+    })
+    .await;
+    assert_eq!(b_got["channel"], json!(t1));
+    assert_no_frames_of_type(&mut d_ws, "text").await;
+    let l_second = until_frame(&mut l_ws, "legacy gets after switch", |frame| {
+        frame["type"] == "text" && frame["text"] == "after B switched"
+    })
+    .await;
+    assert_eq!(l_second["channel"], json!(t1));
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"unview_text","request":"b-unview"})
+        )
+        .await
+        .ok
+    );
+    let a_third = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-send-3","channel":t1,"text":"after B unviewed"}),
+    )
+    .await;
+    assert!(a_third.ok, "{}", a_third.message);
+    assert_no_frames_of_type(&mut b_ws, "text").await;
+    let _ = until_frame(&mut l_ws, "legacy gets after unview", |frame| {
+        frame["type"] == "text" && frame["text"] == "after B unviewed"
+    })
+    .await;
+
+    // ServerText stays a server-wide broadcast to every active session,
+    // regardless of text view or legacy/v2 mode.
+    let server_sent = run_command(
+        &mut admin_ws,
+        json!({"type":"text","request":"server-all","scope":"server","text":"server to everyone"}),
+    )
+    .await;
+    assert!(server_sent.ok, "{}", server_sent.message);
+    for ws in [&mut a_ws, &mut b_ws, &mut d_ws, &mut l_ws] {
+        let got = until_frame(ws, "server text broadcast", |frame| {
+            frame["type"] == "server_text" && frame["text"] == "server to everyone"
+        })
+        .await;
+        assert_eq!(got["text"], "server to everyone");
+    }
+
+    a_ws.close(None).await.unwrap();
+    b_ws.close(None).await.unwrap();
+    d_ws.close(None).await.unwrap();
+    l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_attachment_publish_uses_explicit_text_target_audience_and_history() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-attachment-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-attachment-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-attachment-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+
+    let (u_key, u_public) = key();
+    let u_uid = uid_of(&u_public);
+    let (b_key, b_public) = key();
+    let (c_key, c_public) = key();
+    let (d_key, d_public) = key();
+    let (l_key, l_public) = key();
+    for public in [&u_public, &b_public, &c_public, &d_public, &l_public] {
+        server
+            .app
+            .store
+            .authenticate(public.to_string(), String::new())
+            .await
+            .unwrap();
+    }
+    assign_channel_group(&mut admin_ws, &u_uid, &t1, Some(writer)).await;
+
+    // HTTP file auth is still stage-2 current-channel semantics: the v2
+    // uploader first joins t1 with the same identity in a legacy connection to
+    // upload an unpublished draft. The draft keeps owner=t1; v2 then logs in
+    // (takeover), views t1 and publishes it by explicit target.
+    let (mut upload_legacy, upload_welcome) =
+        login_legacy(&server, &u_key, &u_public, "att-upload-legacy").await;
+    let upload_token = upload_welcome["session"].as_str().unwrap().to_owned();
+    let joined = run_command(
+        &mut upload_legacy,
+        json!({"type":"join","request":"upload-join","channel":t1}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    let draft = upload_draft(
+        &server,
+        &upload_token,
+        &t1,
+        "stage3-draft.txt",
+        b"stage3 attachment bytes",
+    )
+    .await;
+    let file_id = draft["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("draft id missing: {draft}"))
+        .to_owned();
+    upload_legacy.close(None).await.unwrap();
+
+    let (mut u_ws, u_welcome) =
+        login(&server, &u_key, &u_public, "att-U", "", "", true, Some(2)).await;
+    assert_eq!(u_welcome["type"], "welcome", "{u_welcome}");
+    assert_eq!(
+        member(&u_welcome["snapshot"], &u_uid).unwrap()["channel"],
+        json!("lobby-voice")
+    );
+    let (mut b_ws, _) = login_v2(&server, &b_key, &b_public, "att-B").await;
+    let (mut c_ws, _) = login_v2(&server, &c_key, &c_public, "att-C").await;
+    let (mut d_ws, _) = login_v2(&server, &d_key, &d_public, "att-D").await;
+    let (mut l_ws, _) = login_legacy(&server, &l_key, &l_public, "att-L").await;
+    assert!(
+        run_command(
+            &mut u_ws,
+            json!({"type":"view_text","request":"u-view","channel":t1})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-view","channel":t1})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut c_ws,
+            json!({"type":"view_text","request":"c-view","channel":t2})
+        )
+        .await
+        .ok
+    );
+    let legacy_joined = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-join","channel":t1}),
+    )
+    .await;
+    assert!(legacy_joined.ok, "{}", legacy_joined.message);
+    for ws in [
+        &mut u_ws,
+        &mut b_ws,
+        &mut c_ws,
+        &mut d_ws,
+        &mut l_ws,
+        &mut admin_ws,
+    ] {
+        drain_frames(ws).await;
+    }
+
+    let published = run_command(
+        &mut u_ws,
+        json!({"type":"attachment","request":"publish","channel":t1,"file":file_id,"text":"stage3 caption"}),
+    )
+    .await;
+    assert!(published.ok, "{}", published.message);
+    let own_event = event_of(&published, "attachment").expect("publisher attachment event");
+    assert_eq!(own_event["channel"], json!(t1));
+    assert_eq!(own_event["text"], "stage3 caption");
+    assert_eq!(own_event["file"]["id"], json!(file_id));
+    let b_got = until_frame(&mut b_ws, "v2 t1 viewer attachment", |frame| {
+        frame["type"] == "attachment" && frame["file"]["id"] == json!(file_id)
+    })
+    .await;
+    assert_eq!(b_got["channel"], json!(t1));
+    let l_got = until_frame(&mut l_ws, "legacy t1 attachment", |frame| {
+        frame["type"] == "attachment" && frame["file"]["id"] == json!(file_id)
+    })
+    .await;
+    assert_eq!(l_got["channel"], json!(t1));
+    assert_no_frames_of_type(&mut c_ws, "attachment").await;
+    assert_no_frames_of_type(&mut d_ws, "attachment").await;
+
+    // Explicit-target history shows the attachment message on t1 only.
+    let t1_history = run_command(
+        &mut b_ws,
+        json!({"type":"history","request":"t1-history","scope":"channel","channel":t1}),
+    )
+    .await;
+    assert!(t1_history.ok, "{}", t1_history.message);
+    let t1_event = event_of(&t1_history, "history").expect("t1 history");
+    assert_eq!(t1_event["channel"], json!(t1));
+    assert!(t1_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["text"] == "stage3 caption" && message["attachment"]["id"] == json!(file_id)
+        }));
+    let t2_history = run_command(
+        &mut c_ws,
+        json!({"type":"history","request":"t2-history","scope":"channel","channel":t2}),
+    )
+    .await;
+    assert!(t2_history.ok, "{}", t2_history.message);
+    let t2_event = event_of(&t2_history, "history").expect("t2 history");
+    assert!(t2_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|message| message["text"] != "stage3 caption"));
+
+    u_ws.close(None).await.unwrap();
+    b_ws.close(None).await.unwrap();
+    c_ws.close(None).await.unwrap();
+    d_ws.close(None).await.unwrap();
+    l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_text_password_set_clears_all_v2_views_and_unlocks_but_legacy_current_member_stays() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-legacy-password",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let other_text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-legacy-other",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: text.clone(),
+            password: Some("p1".into()),
+        },
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-legacy-password-writer",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+
+    let (a_key, a_public) = key();
+    let a_uid = uid_of(&a_public);
+    let (b_key, b_public) = key();
+    let b_uid = uid_of(&b_public);
+    let (l_key, l_public) = key();
+    let l_uid = uid_of(&l_public);
+    for public in [&a_public, &b_public, &l_public] {
+        server
+            .app
+            .store
+            .authenticate(public.to_string(), String::new())
+            .await
+            .unwrap();
+    }
+    for uid in [&a_uid, &b_uid, &l_uid] {
+        assign_channel_group(&mut admin_ws, uid, &text, Some(writer.clone())).await;
+    }
+
+    let (mut a_ws, _) = login_v2(&server, &a_key, &a_public, "legacy-pw-A").await;
+    let (mut b_ws, _) = login_v2(&server, &b_key, &b_public, "legacy-pw-B").await;
+    let (mut l_ws, _) = login_legacy(&server, &l_key, &l_public, "legacy-pw-L").await;
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-view","channel":text,"password":"p1"})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-view","channel":text,"password":"p1"})
+        )
+        .await
+        .ok
+    );
+    // B unlocks t1 then views another channel; its t1 unlock must be cleared
+    // without a forced-clear event because it is not currently viewing t1.
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-view-other","channel":other_text})
+        )
+        .await
+        .ok
+    );
+    let joined = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-join","channel":text,"password":"p1"}),
+    )
+    .await;
+    assert!(joined.ok, "legacy protected Text join: {}", joined.message);
+    for ws in [&mut a_ws, &mut b_ws, &mut l_ws, &mut admin_ws] {
+        drain_frames(ws).await;
+    }
+
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: text.clone(),
+            password: Some("p2".into()),
+        },
+    )
+    .await;
+    // A is currently viewing t1 -> forced clear with event.
+    let _ = wait_text_view_cleared(&mut a_ws, &text, TEXT_VIEW_CLEARED_PASSWORD).await;
+    let a_frames = frames_for(&mut a_ws, Duration::from_millis(180)).await;
+    let a_snapshot = a_frames
+        .iter()
+        .rev()
+        .find(|frame| frame["type"] == "snapshot")
+        .expect("snapshot after text password change");
+    assert_eq!(
+        member(&a_snapshot["snapshot"], &a_uid).unwrap()["channel"],
+        json!("lobby-voice"),
+        "text password change must not kick the voice session"
+    );
+    assert_v2_snapshot(&a_snapshot["snapshot"], &a_uid);
+    // B (unlocked t1 but viewing another channel) gets no cleared event.
+    let b_frames = frames_for(&mut b_ws, Duration::from_millis(220)).await;
+    assert!(
+        !b_frames
+            .iter()
+            .any(|frame| frame["type"] == "text_view_cleared"),
+        "non-viewer must not receive text_view_cleared: {b_frames:?}"
+    );
+    // Legacy L keeps its current Text channel (old rule), gets no new event,
+    // and can still send old-style channel text.
+    let l_frames = frames_for(&mut l_ws, Duration::from_millis(220)).await;
+    assert!(
+        !l_frames
+            .iter()
+            .any(|frame| frame["type"] == "text_view_cleared"),
+        "legacy session must not receive text_view_cleared: {l_frames:?}"
+    );
+    let l_snapshot = l_frames
+        .iter()
+        .find(|frame| frame["type"] == "snapshot")
+        .expect("legacy snapshot after password change");
+    assert_eq!(
+        member(&l_snapshot["snapshot"], &l_uid).unwrap()["channel"],
+        json!(text)
+    );
+    assert_legacy_snapshot(&l_snapshot["snapshot"]);
+    let legacy_sent = run_command(
+        &mut l_ws,
+        json!({"type":"text","request":"legacy-send","text":"legacy still here"}),
+    )
+    .await;
+    assert!(legacy_sent.ok, "{}", legacy_sent.message);
+    assert!(event_of(&legacy_sent, "text").is_some_and(
+        |event| event["channel"] == json!(text) && event["text"] == "legacy still here"
+    ));
+    assert_no_frames_of_type(&mut a_ws, "text").await;
+
+    // A was cleared: old view cannot send, old password is rejected, new
+    // password works and re-establishes the view.
+    let a_after = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-after","channel":text,"text":"blocked"}),
+    )
+    .await;
+    assert!(!a_after.ok);
+    assert_eq!(a_after.message, TEXT_PASSWORD_REQUIRED);
+    let a_old = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-old","channel":text,"password":"p1"}),
+    )
+    .await;
+    assert!(!a_old.ok);
+    assert_eq!(a_old.message, "频道密码不正确");
+    let a_new = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-new","channel":text,"password":"p2"}),
+    )
+    .await;
+    assert!(a_new.ok, "{}", a_new.message);
+    let a_sent = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-new-send","channel":text,"text":"new password works"}),
+    )
+    .await;
+    assert!(a_sent.ok, "{}", a_sent.message);
+
+    // B's t1 unlock was cleared even though it was viewing other_text.
+    let b_old = run_command(
+        &mut b_ws,
+        json!({"type":"view_text","request":"b-old","channel":text,"password":"p1"}),
+    )
+    .await;
+    assert!(!b_old.ok);
+    assert_eq!(b_old.message, "频道密码不正确");
+    let b_new = run_command(
+        &mut b_ws,
+        json!({"type":"view_text","request":"b-new","channel":text,"password":"p2"}),
+    )
+    .await;
+    assert!(b_new.ok, "{}", b_new.message);
+
+    // Clearing the password removes unlocks but keeps A's current view.
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: text.clone(),
+            password: None,
+        },
+    )
+    .await;
+    let a_clear_send = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-clear-send","channel":text,"text":"view kept"}),
+    )
+    .await;
+    assert!(a_clear_send.ok, "{}", a_clear_send.message);
+    let l_still = run_command(
+        &mut l_ws,
+        json!({"type":"text","request":"l-still","text":"legacy after clear"}),
+    )
+    .await;
+    assert!(l_still.ok, "{}", l_still.message);
+
+    a_ws.close(None).await.unwrap();
+    b_ws.close(None).await.unwrap();
+    l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_permission_revocation_clears_text_view_and_temp_text_channel_but_keeps_text_attach_loss_viewing(
+) {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let temp = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-rv-temp",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-rv-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let protected = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-rv-protected",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: protected.clone(),
+            password: Some("prot-pass".into()),
+        },
+    )
+    .await;
+    let base_caps = vec![ViewChannel, Subscribe, ReadMessages, ListFiles];
+    let server_group = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-rv-server",
+        GroupKind::Server,
+        base_caps.clone(),
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-rv-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+    let (u_key, u_public) = key();
+    let u_uid = uid_of(&u_public);
+    server
+        .app
+        .store
+        .authenticate(u_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_server_groups(&mut admin_ws, &u_uid, vec![server_group]).await;
+    for channel in [&temp, &text, &protected] {
+        assign_channel_group(&mut admin_ws, &u_uid, channel, Some(writer.clone())).await;
+    }
+    let (mut u_ws, welcome) = login_v2(&server, &u_key, &u_public, "v2-rv").await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    assert_eq!(
+        member(&welcome["snapshot"], &u_uid).unwrap()["channel"],
+        Value::Null
+    );
+
+    // Viewing only a temporary Text channel: losing Subscribe clears the view,
+    // notifies, and removes the now-empty temporary channel.
+    assert!(
+        run_command(
+            &mut u_ws,
+            json!({"type":"view_text","request":"view-temp","channel":temp})
+        )
+        .await
+        .ok
+    );
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        vec![ViewChannel, ReadMessages, ListFiles],
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut u_ws, &temp, TEXT_VIEW_PERMISSION_REJECTED).await;
+    wait_channel_removed(&server, &temp).await;
+    assert!(server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .iter()
+        .all(|channel| channel.id != temp));
+    assert!(ping(&mut u_ws).await, "voice-less v2 stays connected");
+
+    // Restore Subscribe; now ReadMessages loss clears the permanent target.
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        base_caps.clone(),
+    )
+    .await;
+    assert!(
+        run_command(
+            &mut u_ws,
+            json!({"type":"view_text","request":"view-text-1","channel":text})
+        )
+        .await
+        .ok
+    );
+    let sent = run_command(
+        &mut u_ws,
+        json!({"type":"text","request":"send-1","channel":text,"text":"rv allowed"}),
+    )
+    .await;
+    assert!(sent.ok, "{}", sent.message);
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        vec![ViewChannel, Subscribe, ListFiles],
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut u_ws, &text, TEXT_VIEW_PERMISSION_REJECTED).await;
+    let after_read_loss = run_command(
+        &mut u_ws,
+        json!({"type":"text","request":"send-after-read-loss","channel":text,"text":"blocked"}),
+    )
+    .await;
+    assert!(!after_read_loss.ok);
+    assert_eq!(after_read_loss.message, TEXT_VIEW_PERMISSION_REJECTED);
+    assert!(ping(&mut u_ws).await);
+
+    // Restore both; ViewChannel loss clears + disconnects only voice; this
+    // voice-less session stays connected and target operations become uniform
+    // unavailable (no channel probing).
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        base_caps.clone(),
+    )
+    .await;
+    assert!(
+        run_command(
+            &mut u_ws,
+            json!({"type":"view_text","request":"view-text-2","channel":text})
+        )
+        .await
+        .ok
+    );
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        vec![Subscribe, ReadMessages, ListFiles],
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut u_ws, &text, TEXT_VIEW_PERMISSION_REJECTED).await;
+    let after_view_loss = run_command(
+        &mut u_ws,
+        json!({"type":"text","request":"send-after-view-loss","channel":text,"text":"blocked"}),
+    )
+    .await;
+    assert!(!after_view_loss.ok);
+    assert_eq!(after_view_loss.message, TEXT_TARGET_UNAVAILABLE);
+    assert!(ping(&mut u_ws).await);
+
+    // Restore capabilities and prove Text/AttachFiles loss does NOT clear view:
+    // subsequent writes fail with specific permission errors while history and
+    // the existing view stay usable.
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        base_caps.clone(),
+    )
+    .await;
+    assert!(
+        run_command(
+            &mut u_ws,
+            json!({"type":"view_text","request":"view-text-3","channel":text})
+        )
+        .await
+        .ok
+    );
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-writer",
+        GroupKind::Channel,
+        vec![AttachFiles],
+    )
+    .await;
+    let no_text_frames = frames_for(&mut u_ws, Duration::from_millis(220)).await;
+    assert!(
+        !no_text_frames
+            .iter()
+            .any(|frame| frame["type"] == "text_view_cleared"),
+        "losing Text must keep the view: {no_text_frames:?}"
+    );
+    let no_text = run_command(
+        &mut u_ws,
+        json!({"type":"text","request":"send-no-text","channel":text,"text":"blocked"}),
+    )
+    .await;
+    assert!(!no_text.ok);
+    assert_eq!(no_text.message, "没有发送频道消息的权限");
+    let history = run_command(
+        &mut u_ws,
+        json!({"type":"history","request":"history-no-text","scope":"channel","channel":text}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-writer",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+    let no_attach_frames = frames_for(&mut u_ws, Duration::from_millis(220)).await;
+    assert!(
+        !no_attach_frames
+            .iter()
+            .any(|frame| frame["type"] == "text_view_cleared"),
+        "losing AttachFiles must keep the view: {no_attach_frames:?}"
+    );
+    let no_attach = run_command(
+        &mut u_ws,
+        json!({"type":"attachment","request":"attach-no-perm","channel":text,"file":"missing"}),
+    )
+    .await;
+    assert!(!no_attach.ok);
+    assert_eq!(no_attach.message, "没有发送附件的权限，请管理员授权");
+    let restored_text = run_command(
+        &mut u_ws,
+        json!({"type":"text","request":"send-text-restored","channel":text,"text":"works"}),
+    )
+    .await;
+    assert!(restored_text.ok, "{}", restored_text.message);
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+
+    // A permission revocation (Subscribe) clears the view but retains the
+    // channel unlock: after restoring Subscribe, viewing the protected target
+    // again needs no password.
+    assert!(run_command(
+        &mut u_ws,
+        json!({"type":"view_text","request":"view-protected","channel":protected,"password":"prot-pass"})
+    )
+    .await
+    .ok);
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        vec![ViewChannel, ReadMessages, ListFiles],
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut u_ws, &protected, TEXT_VIEW_PERMISSION_REJECTED).await;
+    update_group_caps(
+        &mut admin_ws,
+        &server,
+        "stage3-rv-server",
+        GroupKind::Server,
+        base_caps,
+    )
+    .await;
+    let view_unlocked = run_command(
+        &mut u_ws,
+        json!({"type":"view_text","request":"view-protected-unlocked","channel":protected}),
+    )
+    .await;
+    assert!(
+        view_unlocked.ok,
+        "permission loss must not remove the password unlock: {}",
+        view_unlocked.message
+    );
+
+    u_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_temporary_text_channels_follow_viewers_disconnect_switch_and_legacy_occupancy() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let temp1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-temp-text-one",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let temp2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-temp-text-two",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let temp3 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-temp-text-three",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let perm = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-temp-permanent",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let (a_key, a_public) = key();
+    let (mut a_ws, _) = login_v2(&server, &a_key, &a_public, "temp-text-A").await;
+    let (b_key, b_public) = key();
+    let (mut b_ws, _) = login_v2(&server, &b_key, &b_public, "temp-text-B").await;
+    let (l_key, l_public) = key();
+    let (mut l_ws, _) = login_legacy(&server, &l_key, &l_public, "temp-text-L").await;
+
+    // Two v2 viewers: switching one view away keeps the temp channel because
+    // the other viewer still occupies it; unviewing the last one removes it.
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-temp1","channel":temp1})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-temp1","channel":temp1})
+        )
+        .await
+        .ok
+    );
+    let switched = run_command(
+        &mut a_ws,
+        json!({"type":"view_text","request":"a-perm","channel":perm}),
+    )
+    .await;
+    assert!(switched.ok, "{}", switched.message);
+    assert!(server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .iter()
+        .any(|channel| channel.id == temp1));
+    let b_unview = run_command(
+        &mut b_ws,
+        json!({"type":"unview_text","request":"b-unview-temp1"}),
+    )
+    .await;
+    assert!(b_unview.ok, "{}", b_unview.message);
+    wait_channel_removed(&server, &temp1).await;
+
+    // Disconnect of the last viewer releases a temporary text channel through
+    // session cleanup.
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-temp2","channel":temp2})
+        )
+        .await
+        .ok
+    );
+    a_ws.close(None).await.unwrap();
+    wait_channel_removed(&server, &temp2).await;
+
+    // A legacy current channel counts as occupancy alongside v2 text viewers:
+    // the v2 viewer leaving does not delete it until the legacy member moves.
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-temp3","channel":temp3})
+        )
+        .await
+        .ok
+    );
+    let l_join = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-temp3","channel":temp3}),
+    )
+    .await;
+    assert!(l_join.ok, "{}", l_join.message);
+    let b_unview3 = run_command(
+        &mut b_ws,
+        json!({"type":"unview_text","request":"b-unview-temp3"}),
+    )
+    .await;
+    assert!(b_unview3.ok, "{}", b_unview3.message);
+    assert!(server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .iter()
+        .any(|channel| channel.id == temp3));
+    let l_move = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-leave-temp3","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(l_move.ok, "{}", l_move.message);
+    wait_channel_removed(&server, &temp3).await;
+    let remaining = server.app.store.channels().await.unwrap();
+    assert!(remaining
+        .iter()
+        .all(|channel| channel.id != temp1 && channel.id != temp2 && channel.id != temp3));
+    assert!(remaining.iter().any(|channel| channel.id == perm));
+
+    b_ws.close(None).await.unwrap();
+    l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reconnect_notice_is_filtered_by_snapshot_visibility_for_voice_text_and_voice_less_members()
+{
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-notice-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let hidden_group = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-notice-no-subscribe",
+        GroupKind::Server,
+        vec![ViewChannel, JoinVoice, ReadMessages, ListFiles],
+    )
+    .await;
+    let no_join_group = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-notice-no-join",
+        GroupKind::Server,
+        vec![ViewChannel, Subscribe, ReadMessages, ListFiles],
+    )
+    .await;
+
+    // Hidden legacy and v2 observers lack Subscribe, so no member (including
+    // the reconnecting one) appears in their Snapshot.members.
+    let (l_hid_key, l_hid_public) = key();
+    let l_hid_uid = uid_of(&l_hid_public);
+    let (v_hid_key, v_hid_public) = key();
+    let v_hid_uid = uid_of(&v_hid_public);
+    let (m2_key, m2_public) = key();
+    let m2_uid = uid_of(&m2_public);
+    for public in [&l_hid_public, &v_hid_public, &m2_public] {
+        server
+            .app
+            .store
+            .authenticate(public.to_string(), String::new())
+            .await
+            .unwrap();
+    }
+    assign_server_groups(&mut admin_ws, &l_hid_uid, vec![hidden_group.clone()]).await;
+    assign_server_groups(&mut admin_ws, &v_hid_uid, vec![hidden_group]).await;
+    assign_server_groups(&mut admin_ws, &m2_uid, vec![no_join_group]).await;
+
+    let (l_vis_key, l_vis_public) = key();
+    let (v_vis_key, v_vis_public) = key();
+    let (m_key, m_public) = key();
+    let (m3_key, m3_public) = key();
+    let (mut l_vis, _) = login_legacy(&server, &l_vis_key, &l_vis_public, "notice-L-vis").await;
+    let (mut v_vis, _) = login_v2(&server, &v_vis_key, &v_vis_public, "notice-V-vis").await;
+    let (mut l_hid, _) = login(
+        &server,
+        &l_hid_key,
+        &l_hid_public,
+        "notice-L-hid",
+        "",
+        "",
+        false,
+        None,
+    )
+    .await;
+    let (mut v_hid, _) = login(
+        &server,
+        &v_hid_key,
+        &v_hid_public,
+        "notice-V-hid",
+        "",
+        "",
+        false,
+        Some(2),
+    )
+    .await;
+
+    // (1) v2 member in the default voice room: visible legacy and v2
+    // observers get the reconnect notice; observers without Subscribe do not.
+    let (mut m_old, _) = login_v2(&server, &m_key, &m_public, "notice-M-voice").await;
+    for ws in [
+        &mut l_vis,
+        &mut v_vis,
+        &mut l_hid,
+        &mut v_hid,
+        &mut admin_ws,
+    ] {
+        drain_frames(ws).await;
+    }
+    let (mut m_new, m_welcome) = login(
+        &server,
+        &m_key,
+        &m_public,
+        "notice-M-voice",
+        "",
+        "",
+        true,
+        Some(2),
+    )
+    .await;
+    assert_eq!(m_welcome["type"], "welcome", "{m_welcome}");
+    wait_reconnect_notice(&mut l_vis).await;
+    wait_reconnect_notice(&mut v_vis).await;
+    assert_no_reconnect_notice(&mut l_hid).await;
+    assert_no_reconnect_notice(&mut v_hid).await;
+    let _ = until_frame(&mut m_old, "old M voice replaced", |frame| {
+        frame["type"] == "end"
+    })
+    .await;
+    wait_close(&mut m_old).await;
+    m_new.close(None).await.unwrap();
+
+    // (2) v2 voice-less member: appears in no viewer's snapshot -> nobody
+    // receives a reconnect notice.
+    let (mut m2_old, m2_welcome) = login_v2(&server, &m2_key, &m2_public, "notice-M2").await;
+    assert_eq!(
+        member(&m2_welcome["snapshot"], &m2_uid).unwrap()["channel"],
+        Value::Null
+    );
+    for ws in [
+        &mut l_vis,
+        &mut v_vis,
+        &mut l_hid,
+        &mut v_hid,
+        &mut admin_ws,
+    ] {
+        drain_frames(ws).await;
+    }
+    let (mut m2_new, m2_re_welcome) = login(
+        &server,
+        &m2_key,
+        &m2_public,
+        "notice-M2",
+        "",
+        "",
+        true,
+        Some(2),
+    )
+    .await;
+    assert_eq!(m2_re_welcome["type"], "welcome", "{m2_re_welcome}");
+    assert_no_reconnect_notice(&mut l_vis).await;
+    assert_no_reconnect_notice(&mut v_vis).await;
+    assert_no_reconnect_notice(&mut l_hid).await;
+    assert_no_reconnect_notice(&mut v_hid).await;
+    let _ = until_frame(&mut m2_old, "old M2 replaced", |frame| {
+        frame["type"] == "end"
+    })
+    .await;
+    wait_close(&mut m2_old).await;
+    m2_new.close(None).await.unwrap();
+
+    // (3) legacy member in a Text channel: legacy viewers with View+Subscribe
+    // still see it (old behavior), while even a v2 viewer actively viewing
+    // that same Text channel does not see it in Snapshot.members and receives
+    // no reconnect notice.
+    assert!(
+        run_command(
+            &mut v_vis,
+            json!({"type":"view_text","request":"v-vis-view","channel":text})
+        )
+        .await
+        .ok
+    );
+    let (mut m3_old, _) = login_legacy(&server, &m3_key, &m3_public, "notice-M3-legacy").await;
+    let joined = run_command(
+        &mut m3_old,
+        json!({"type":"join","request":"m3-join","channel":text}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    for ws in [
+        &mut l_vis,
+        &mut v_vis,
+        &mut l_hid,
+        &mut v_hid,
+        &mut admin_ws,
+    ] {
+        drain_frames(ws).await;
+    }
+    let (mut m3_new, m3_welcome) = login(
+        &server,
+        &m3_key,
+        &m3_public,
+        "notice-M3-legacy",
+        "",
+        "",
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(m3_welcome["type"], "welcome", "{m3_welcome}");
+    assert_eq!(
+        member(&m3_welcome["snapshot"], &uid_of(&m3_public)).unwrap()["channel"],
+        json!(text)
+    );
+    wait_reconnect_notice(&mut l_vis).await;
+    assert_no_reconnect_notice(&mut v_vis).await;
+    assert_no_reconnect_notice(&mut l_hid).await;
+    assert_no_reconnect_notice(&mut v_hid).await;
+    let _ = until_frame(&mut m3_old, "old M3 replaced", |frame| {
+        frame["type"] == "end"
+    })
+    .await;
+    wait_close(&mut m3_old).await;
+    m3_new.close(None).await.unwrap();
+
+    l_vis.close(None).await.unwrap();
+    v_vis.close(None).await.unwrap();
+    l_hid.close(None).await.unwrap();
+    v_hid.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_delete_text_channel_clears_views_and_deleting_voice_preserves_text_view() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-delete-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let other_text = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-delete-other-text",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let voice = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-delete-voice",
+        ChannelKind::Voice,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-delete-writer",
+        GroupKind::Channel,
+        vec![Text, AttachFiles],
+    )
+    .await;
+
+    let (a_key, a_public) = key();
+    let a_uid = uid_of(&a_public);
+    let (b_key, b_public) = key();
+    let (d_key, d_public) = key();
+    let d_uid = uid_of(&d_public);
+    let (c_key, c_public) = key();
+    let c_uid = uid_of(&c_public);
+    for public in [&a_public, &b_public, &d_public, &c_public] {
+        server
+            .app
+            .store
+            .authenticate(public.to_string(), String::new())
+            .await
+            .unwrap();
+    }
+    assign_channel_group(&mut admin_ws, &a_uid, &text, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &d_uid, &other_text, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &c_uid, "lobby-text", Some(writer)).await;
+
+    let (mut a_ws, _) = login_v2(&server, &a_key, &a_public, "delete-A").await;
+    let (mut b_ws, _) = login_v2(&server, &b_key, &b_public, "delete-B").await;
+    let (mut d_ws, _) = login_v2(&server, &d_key, &d_public, "delete-D").await;
+    let (mut c_ws, _) = login_v2(&server, &c_key, &c_public, "delete-C").await;
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-view","channel":text})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-view","channel":text})
+        )
+        .await
+        .ok
+    );
+    let a_sent = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-send","channel":text,"text":"before delete"}),
+    )
+    .await;
+    assert!(a_sent.ok, "{}", a_sent.message);
+    assert!(
+        run_command(
+            &mut c_ws,
+            json!({"type":"view_text","request":"c-view","channel":"lobby-text"})
+        )
+        .await
+        .ok
+    );
+    let c_sent = run_command(
+        &mut c_ws,
+        json!({"type":"text","request":"c-send","channel":"lobby-text","text":"default stays"}),
+    )
+    .await;
+    assert!(c_sent.ok, "{}", c_sent.message);
+
+    // D joins a custom voice channel and views a text channel independently.
+    let joined = run_command(
+        &mut d_ws,
+        json!({"type":"join","request":"d-join","channel":voice}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    assert!(
+        run_command(
+            &mut d_ws,
+            json!({"type":"view_text","request":"d-view","channel":other_text})
+        )
+        .await
+        .ok
+    );
+
+    // Delete the viewed Text channel: both v2 viewers are cleared and notified
+    // (while keeping their voice positions); the channel disappears.
+    let deleted = manage(
+        &mut admin_ws,
+        ManagementCommand::DeleteChannel { id: text.clone() },
+    )
+    .await;
+    assert!(deleted.ok, "{}", deleted.message);
+    let _ = wait_text_view_cleared(&mut a_ws, &text, TEXT_VIEW_CLEARED_DELETED).await;
+    let _ = wait_text_view_cleared(&mut b_ws, &text, TEXT_VIEW_CLEARED_DELETED).await;
+    let a_frames = frames_for(&mut a_ws, Duration::from_millis(220)).await;
+    let a_snapshot = a_frames
+        .iter()
+        .rev()
+        .find(|frame| frame["type"] == "snapshot")
+        .expect("snapshot after text channel deletion");
+    assert_eq!(
+        member(&a_snapshot["snapshot"], &a_uid).unwrap()["channel"],
+        json!("lobby-voice"),
+        "deleting a text channel must not move the voice location"
+    );
+    assert!(!channel_ids(&a_snapshot["snapshot"])
+        .iter()
+        .any(|id| id == &text));
+    let a_missing = run_command(
+        &mut a_ws,
+        json!({"type":"text","request":"a-after-delete","channel":text,"text":"gone"}),
+    )
+    .await;
+    assert!(!a_missing.ok);
+    assert_eq!(a_missing.message, TEXT_TARGET_UNAVAILABLE);
+    let b_frames = frames_for(&mut b_ws, Duration::from_millis(180)).await;
+    assert!(b_frames.iter().any(|frame| {
+        frame["type"] == "snapshot" && !channel_ids(&frame["snapshot"]).iter().any(|id| id == &text)
+    }));
+
+    // Deleting D's custom voice channel relocates D's voice but preserves its
+    // independent text view/unlock state and ability to send to other_text.
+    let deleted_voice = manage(
+        &mut admin_ws,
+        ManagementCommand::DeleteChannel { id: voice.clone() },
+    )
+    .await;
+    assert!(deleted_voice.ok, "{}", deleted_voice.message);
+    let d_moved = until_frame(&mut d_ws, "D moved by voice deletion", |frame| {
+        frame["type"] == "snapshot"
+            && member(&frame["snapshot"], &d_uid)
+                .is_some_and(|member| member["channel"] == json!("lobby-voice"))
+    })
+    .await;
+    assert!(!channel_ids(&d_moved["snapshot"])
+        .iter()
+        .any(|id| id == &voice));
+    let d_sent = run_command(
+        &mut d_ws,
+        json!({"type":"text","request":"d-send","channel":other_text,"text":"text view survived"}),
+    )
+    .await;
+    assert!(d_sent.ok, "{}", d_sent.message);
+    assert!(event_of(&d_sent, "text").is_some_and(|event| {
+        event["channel"] == json!(other_text) && event["text"] == "text view survived"
+    }));
+
+    // A failed deletion (protected default Text channel) must not clear the
+    // viewer's current view.
+    for ws in [&mut c_ws, &mut admin_ws] {
+        drain_frames(ws).await;
+    }
+    let failed = manage(
+        &mut admin_ws,
+        ManagementCommand::DeleteChannel {
+            id: "lobby-text".into(),
+        },
+    )
+    .await;
+    assert!(!failed.ok);
+    assert_eq!(failed.message, "不能删除默认频道");
+    let c_frames = frames_for(&mut c_ws, Duration::from_millis(200)).await;
+    assert!(
+        !c_frames
+            .iter()
+            .any(|frame| frame["type"] == "text_view_cleared"),
+        "failed delete must not clear text view: {c_frames:?}"
+    );
+    let c_still = run_command(
+        &mut c_ws,
+        json!({"type":"text","request":"c-still","channel":"lobby-text","text":"still viewed"}),
+    )
+    .await;
+    assert!(c_still.ok, "{}", c_still.message);
+
+    a_ws.close(None).await.unwrap();
+    b_ws.close(None).await.unwrap();
+    d_ws.close(None).await.unwrap();
+    c_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_targets_share_message_and_history_buckets_and_view_text_has_its_own_fixed_bucket()
+{
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-rate-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-rate-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    // Test-local runtime settings: lower the message bucket to 2 burst / 1 per
+    // second to prove cross-target sharing without changing any defaults.
+    let mut hardening = server.app.store.hardening_settings().await.unwrap();
+    hardening.message_rate.burst = 2;
+    hardening.message_rate.per_second = 1;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::HardeningSettings {
+            settings: hardening,
+        },
+    )
+    .await;
+
+    let base_caps = vec![ViewChannel, Subscribe, ReadMessages, ListFiles, ServerText];
+    let server_group = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-rate-server",
+        GroupKind::Server,
+        base_caps,
+    )
+    .await;
+    let writer = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-rate-writer",
+        GroupKind::Channel,
+        vec![Text],
+    )
+    .await;
+    let (r_key, r_public) = key();
+    let r_uid = uid_of(&r_public);
+    server
+        .app
+        .store
+        .authenticate(r_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_server_groups(&mut admin_ws, &r_uid, vec![server_group]).await;
+    assign_channel_group(&mut admin_ws, &r_uid, &t1, Some(writer.clone())).await;
+    assign_channel_group(&mut admin_ws, &r_uid, &t2, Some(writer)).await;
+    let (mut r_ws, _) = login_v2(&server, &r_key, &r_public, "rate-R").await;
+
+    // Invalid target/view checks happen before the message bucket: two failed
+    // sends must not consume the two available message tokens.
+    let invalid = run_command(
+        &mut r_ws,
+        json!({"type":"text","request":"rate-voice","channel":"lobby-voice","text":"x"}),
+    )
+    .await;
+    assert!(!invalid.ok);
+    assert_eq!(invalid.message, TEXT_SEND_VOICE_REJECTED);
+    let not_viewing = run_command(
+        &mut r_ws,
+        json!({"type":"text","request":"rate-not-viewing","channel":t1,"text":"x"}),
+    )
+    .await;
+    assert!(!not_viewing.ok);
+    assert_eq!(not_viewing.message, TEXT_NOT_VIEWING);
+
+    // One message token on t1 + one on t2 use the same UID bucket; the third
+    // message (server scope) must be rejected even though its target differs.
+    assert!(
+        run_command(
+            &mut r_ws,
+            json!({"type":"view_text","request":"r-view-t1","channel":t1})
+        )
+        .await
+        .ok
+    );
+    let first = run_command(
+        &mut r_ws,
+        json!({"type":"text","request":"rate-first","channel":t1,"text":"token one"}),
+    )
+    .await;
+    assert!(first.ok, "{}", first.message);
+    assert!(
+        run_command(
+            &mut r_ws,
+            json!({"type":"view_text","request":"r-view-t2","channel":t2})
+        )
+        .await
+        .ok
+    );
+    let second = run_command(
+        &mut r_ws,
+        json!({"type":"text","request":"rate-second","channel":t2,"text":"token two"}),
+    )
+    .await;
+    assert!(second.ok, "{}", second.message);
+    let third = run_command(
+        &mut r_ws,
+        json!({"type":"text","request":"rate-third","scope":"server","text":"token three"}),
+    )
+    .await;
+    assert!(!third.ok);
+    assert_eq!(third.message, MESSAGE_RATE_REJECTED);
+
+    // Switching views and then reading history across both targets hits the
+    // unchanged history bucket (shared per UID, not per target).
+    assert!(
+        run_command(
+            &mut r_ws,
+            json!({"type":"view_text","request":"r-view-t1-again","channel":t1})
+        )
+        .await
+        .ok
+    );
+    let mut history_rate_limited = false;
+    for index in 0..14 {
+        let target = if index % 2 == 0 { &t1 } else { &t2 };
+        let outcome = run_command(
+            &mut r_ws,
+            json!({"type":"history","request":format!("rate-history-{index}"),"scope":"channel","channel":target}),
+        )
+        .await;
+        if !outcome.ok {
+            assert_eq!(outcome.message, HISTORY_RATE_REJECTED);
+            history_rate_limited = true;
+            break;
+        }
+    }
+    assert!(
+        history_rate_limited,
+        "rapid history requests across targets must share the per-UID history bucket"
+    );
+
+    // Admin has a fresh message bucket and can view rapidly. The fixed
+    // view_text bucket rejects after the burst, but never consumes the message
+    // bucket: a channel text send still succeeds after view rate limiting.
+    let mut view_rate_limited = false;
+    for index in 0..14 {
+        let outcome = run_command(
+            &mut admin_ws,
+            json!({"type":"view_text","request":format!("admin-view-{index}"),"channel":"lobby-text"}),
+        )
+        .await;
+        if !outcome.ok {
+            assert_eq!(outcome.message, TEXT_VIEW_RATE_REJECTED);
+            view_rate_limited = true;
+            break;
+        }
+    }
+    assert!(
+        view_rate_limited,
+        "rapid view_text switches must hit the fixed view bucket"
+    );
+    let admin_sent = run_command(
+        &mut admin_ws,
+        json!({"type":"text","request":"admin-view-independent-send","channel":"lobby-text","text":"still allowed"}),
+    )
+    .await;
+    assert!(
+        admin_sent.ok,
+        "view_text must not consume the message bucket: {}",
+        admin_sent.message
+    );
+
+    r_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_v2_commands_and_explicit_target_fields_are_business_errors_without_disconnect() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let (mut ws, welcome) =
+        login_legacy(&server, &admin.key, &admin.public, "legacy-new-shapes").await;
+    assert_eq!(welcome["type"], "welcome");
+    for (request, frame, expected) in [
+        (
+            "legacy-view",
+            json!({"type":"view_text","request":"legacy-view","channel":"lobby-text"}),
+            LEGACY_MODEL_REJECTED,
+        ),
+        (
+            "legacy-unview",
+            json!({"type":"unview_text","request":"legacy-unview"}),
+            LEGACY_MODEL_REJECTED,
+        ),
+        (
+            "legacy-text-target",
+            json!({"type":"text","request":"legacy-text-target","text":"x","channel":"lobby-text"}),
+            LEGACY_MODEL_REJECTED,
+        ),
+        (
+            "legacy-history-target",
+            json!({"type":"history","request":"legacy-history-target","scope":"channel","channel":"lobby-text"}),
+            LEGACY_MODEL_REJECTED,
+        ),
+        (
+            "legacy-attachment-target",
+            json!({"type":"attachment","request":"legacy-attachment-target","file":"missing","channel":"lobby-text"}),
+            LEGACY_MODEL_REJECTED,
+        ),
+    ] {
+        let outcome = run_command(&mut ws, frame).await;
+        assert!(!outcome.ok, "{request}");
+        assert_eq!(outcome.message, expected, "{request}");
+        assert!(ping(&mut ws).await, "{request} must not disconnect legacy");
+    }
+
+    // Legacy's original commands still work exactly as before (no explicit
+    // target field, current channel semantics, same error/notice shapes).
+    let joined = run_command(
+        &mut ws,
+        json!({"type":"join","request":"legacy-join-text","channel":"lobby-text"}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    let sent = run_command(
+        &mut ws,
+        json!({"type":"text","request":"legacy-old-shape","text":"old shape still works"}),
+    )
+    .await;
+    assert!(sent.ok, "{}", sent.message);
+    let event = event_of(&sent, "text").expect("legacy text event");
+    assert_eq!(event["channel"], json!("lobby-text"));
+    let history = run_command(
+        &mut ws,
+        json!({"type":"history","request":"legacy-old-history","scope":"channel"}),
+    )
+    .await;
+    assert!(history.ok, "{}", history.message);
+    let history_event = event_of(&history, "history").expect("legacy history event");
+    assert_eq!(history_event["channel"], json!("lobby-text"));
+    assert!(history_event["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["text"] == "old shape still works"));
+    ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn file_deleted_event_follows_text_view_audience_with_legacy_union() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let t1 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-file-event-one",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let t2 = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-file-event-two",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let ops = create_group(
+        &server,
+        &mut admin_ws,
+        "stage3-file-ops",
+        GroupKind::Channel,
+        vec![Upload, DeleteFiles],
+    )
+    .await;
+    let (owner_key, owner_public) = key();
+    let owner_uid = uid_of(&owner_public);
+    server
+        .app
+        .store
+        .authenticate(owner_public.clone(), String::new())
+        .await
+        .unwrap();
+    assign_channel_group(&mut admin_ws, &owner_uid, &t1, Some(ops)).await;
+
+    // Legacy owner uploads/deletes a channel file while on t1; HTTP file auth
+    // remains current-channel (stage 4), but the resulting FileDeleted event
+    // follows the new channel-event audience.
+    let (mut owner_ws, owner_welcome) =
+        login_legacy(&server, &owner_key, &owner_public, "file-owner").await;
+    let owner_token = owner_welcome["session"].as_str().unwrap().to_owned();
+    let joined = run_command(
+        &mut owner_ws,
+        json!({"type":"join","request":"owner-join","channel":t1}),
+    )
+    .await;
+    assert!(joined.ok, "{}", joined.message);
+    let (a_key, a_public) = key();
+    let (mut a_ws, _) = login_v2(&server, &a_key, &a_public, "file-A").await;
+    let (c_key, c_public) = key();
+    let (mut c_ws, _) = login_v2(&server, &c_key, &c_public, "file-C").await;
+    let (d_key, d_public) = key();
+    let (mut d_ws, _) = login_v2(&server, &d_key, &d_public, "file-D").await;
+    let (l_key, l_public) = key();
+    let (mut l_ws, _) = login_legacy(&server, &l_key, &l_public, "file-L").await;
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-view","channel":t1})
+        )
+        .await
+        .ok
+    );
+    assert!(
+        run_command(
+            &mut c_ws,
+            json!({"type":"view_text","request":"c-view","channel":t2})
+        )
+        .await
+        .ok
+    );
+    let l_joined = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-join","channel":t1}),
+    )
+    .await;
+    assert!(l_joined.ok, "{}", l_joined.message);
+
+    let uploaded = upload_channel_file(
+        &server,
+        &owner_token,
+        &t1,
+        "stage3-event-file.txt",
+        b"file event bytes",
+    )
+    .await;
+    let file_id = uploaded["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("uploaded file id missing: {uploaded}"))
+        .to_owned();
+    for ws in [
+        &mut owner_ws,
+        &mut a_ws,
+        &mut c_ws,
+        &mut d_ws,
+        &mut l_ws,
+        &mut admin_ws,
+    ] {
+        drain_frames(ws).await;
+    }
+    delete_channel_file(&server, &owner_token, &t1, &file_id).await;
+    let owner_event = until_frame(&mut owner_ws, "owner file_deleted", |frame| {
+        frame["type"] == "file_deleted" && frame["file"] == json!(file_id)
+    })
+    .await;
+    assert_eq!(owner_event["channel"], json!(t1));
+    let a_event = until_frame(&mut a_ws, "v2 viewer file_deleted", |frame| {
+        frame["type"] == "file_deleted" && frame["file"] == json!(file_id)
+    })
+    .await;
+    assert_eq!(a_event["channel"], json!(t1));
+    let l_event = until_frame(&mut l_ws, "legacy t1 file_deleted", |frame| {
+        frame["type"] == "file_deleted" && frame["file"] == json!(file_id)
+    })
+    .await;
+    assert_eq!(l_event["channel"], json!(t1));
+    assert_no_frames_of_type(&mut c_ws, "file_deleted").await;
+    assert_no_frames_of_type(&mut d_ws, "file_deleted").await;
+
+    owner_ws.close(None).await.unwrap();
+    a_ws.close(None).await.unwrap();
+    c_ws.close(None).await.unwrap();
+    d_ws.close(None).await.unwrap();
+    l_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v2_takeover_does_not_inherit_text_view_or_unlock_and_releases_old_temp_text() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let protected = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-takeover-protected",
+        ChannelKind::Text,
+        ChannelLifetime::Permanent,
+    )
+    .await;
+    let temp = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-takeover-temp",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: protected.clone(),
+            password: Some("takeover-pass".into()),
+        },
+    )
+    .await;
+
+    let (key, public) = key();
+    let (mut first_ws, _) = login_v2(&server, &key, &public, "takeover-text").await;
+    assert!(run_command(
+        &mut first_ws,
+        json!({"type":"view_text","request":"first-view","channel":protected,"password":"takeover-pass"})
+    )
+    .await
+    .ok);
+    // The first unlock works.
+    let unlocked_history = run_command(
+        &mut first_ws,
+        json!({"type":"history","request":"first-history","scope":"channel","channel":protected}),
+    )
+    .await;
+    assert!(unlocked_history.ok, "{}", unlocked_history.message);
+
+    // S2 takeover starts with a fresh text state: neither the view nor the
+    // protected channel unlock is inherited.
+    let (mut second_ws, second_welcome) = login(
+        &server,
+        &key,
+        &public,
+        "takeover-text",
+        "",
+        "",
+        true,
+        Some(2),
+    )
+    .await;
+    assert_eq!(second_welcome["type"], "welcome", "{second_welcome}");
+    let locked_history = run_command(
+        &mut second_ws,
+        json!({"type":"history","request":"second-history","scope":"channel","channel":protected}),
+    )
+    .await;
+    assert!(!locked_history.ok);
+    assert_eq!(locked_history.message, TEXT_PASSWORD_REQUIRED);
+    let view_without_pw = run_command(
+        &mut second_ws,
+        json!({"type":"view_text","request":"second-view-no-pw","channel":protected}),
+    )
+    .await;
+    assert!(!view_without_pw.ok);
+    assert_eq!(view_without_pw.message, "频道密码不正确");
+    let _ = until_frame(&mut first_ws, "first text session replaced", |frame| {
+        frame["type"] == "end"
+    })
+    .await;
+    wait_close(&mut first_ws).await;
+
+    // Now view a temporary Text channel and take over again: the replacement
+    // gets no text view, and the old session's cleanup releases the temporary
+    // channel because no viewer remains.
+    assert!(
+        run_command(
+            &mut second_ws,
+            json!({"type":"view_text","request":"second-view-temp","channel":temp})
+        )
+        .await
+        .ok
+    );
+    assert!(server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .iter()
+        .any(|channel| channel.id == temp));
+    let (mut third_ws, third_welcome) = login(
+        &server,
+        &key,
+        &public,
+        "takeover-text",
+        "",
+        "",
+        true,
+        Some(2),
+    )
+    .await;
+    assert_eq!(third_welcome["type"], "welcome", "{third_welcome}");
+    let _ = until_frame(&mut second_ws, "second text session replaced", |frame| {
+        frame["type"] == "end"
+    })
+    .await;
+    wait_close(&mut second_ws).await;
+    wait_channel_removed(&server, &temp).await;
+    // The replacement cannot history/read or send to the temp channel without
+    // establishing a new view (history itself is allowed by plan matrix only if
+    // the channel still exists; it must no longer exist).
+    let gone = run_command(
+        &mut third_ws,
+        json!({"type":"history","request":"third-history","scope":"channel","channel":temp}),
+    )
+    .await;
+    assert!(!gone.ok);
+    assert_eq!(gone.message, TEXT_TARGET_UNAVAILABLE);
+
+    third_ws.close(None).await.unwrap();
+    admin_ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn password_set_cleans_temporary_text_channels_unless_a_legacy_current_occupant_remains() {
+    let (server, admin) = start_with_admin(LegacyClients::Allow).await;
+    let mut admin_ws = login_admin(&server, &admin).await;
+    let cp_clean = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-pw-temp-cp-clean",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let cfg_clean = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-pw-temp-cfg-clean",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let cfg_legacy = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-pw-temp-cfg-legacy",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let cp_legacy = create_channel(
+        &server,
+        &mut admin_ws,
+        "stage3-pw-temp-cp-legacy",
+        ChannelKind::Text,
+        ChannelLifetime::Temporary,
+    )
+    .await;
+    let (a_key, a_public) = key();
+    let (mut a_ws, _) = login_v2(&server, &a_key, &a_public, "pw-temp-A").await;
+    let (b_key, b_public) = key();
+    let (mut b_ws, _) = login_v2(&server, &b_key, &b_public, "pw-temp-B").await;
+    let (l_key, l_public) = key();
+    let (mut l_ws, _) = login_legacy(&server, &l_key, &l_public, "pw-temp-L").await;
+
+    // ChannelPassword Set: the last v2 viewer is cleared and the resulting
+    // empty temporary Text channel is cleaned up.
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-cp-clean","channel":cp_clean})
+        )
+        .await
+        .ok
+    );
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: cp_clean.clone(),
+            password: Some("cp-clean-pass".into()),
+        },
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut a_ws, &cp_clean, TEXT_VIEW_CLEARED_PASSWORD).await;
+    wait_channel_removed(&server, &cp_clean).await;
+    let a_frames = frames_for(&mut a_ws, Duration::from_millis(200)).await;
+    let a_snapshot = a_frames
+        .iter()
+        .rev()
+        .find(|frame| frame["type"] == "snapshot")
+        .expect("snapshot after temporary password cleanup");
+    assert!(!channel_ids(&a_snapshot["snapshot"])
+        .iter()
+        .any(|id| id == &cp_clean));
+    assert!(!a_snapshot["snapshot"]["access"]["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["channel"] == json!(cp_clean)));
+
+    // ConfigureChannel Set has the same cleanup behavior.
+    assert!(
+        run_command(
+            &mut a_ws,
+            json!({"type":"view_text","request":"a-cfg-clean","channel":cfg_clean})
+        )
+        .await
+        .ok
+    );
+    let cfg_clean_name = server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|channel| channel.id == cfg_clean)
+        .unwrap()
+        .name;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ConfigureChannel {
+            config: password_update_with_lifetime(
+                &cfg_clean,
+                &cfg_clean_name,
+                ChannelLifetime::Temporary,
+                Some("cfg-clean-pass"),
+            ),
+        },
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut a_ws, &cfg_clean, TEXT_VIEW_CLEARED_PASSWORD).await;
+    wait_channel_removed(&server, &cfg_clean).await;
+
+    // ConfigureChannel Set with a legacy current occupant: the v2 viewer is
+    // cleared, but the temp channel stays until the legacy member moves away.
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-cfg-legacy","channel":cfg_legacy})
+        )
+        .await
+        .ok
+    );
+    let l_join = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-cfg-legacy","channel":cfg_legacy}),
+    )
+    .await;
+    assert!(l_join.ok, "{}", l_join.message);
+    let cfg_legacy_name = server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|channel| channel.id == cfg_legacy)
+        .unwrap()
+        .name;
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ConfigureChannel {
+            config: password_update_with_lifetime(
+                &cfg_legacy,
+                &cfg_legacy_name,
+                ChannelLifetime::Temporary,
+                Some("cfg-legacy-pass"),
+            ),
+        },
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut b_ws, &cfg_legacy, TEXT_VIEW_CLEARED_PASSWORD).await;
+    assert!(server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .iter()
+        .any(|channel| channel.id == cfg_legacy));
+    let l_move = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-cfg-legacy-leave","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(l_move.ok, "{}", l_move.message);
+    wait_channel_removed(&server, &cfg_legacy).await;
+
+    // ChannelPassword Set with a legacy current occupant likewise keeps the
+    // channel until that legacy member moves.
+    assert!(
+        run_command(
+            &mut b_ws,
+            json!({"type":"view_text","request":"b-cp-legacy","channel":cp_legacy})
+        )
+        .await
+        .ok
+    );
+    let l_join2 = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-cp-legacy","channel":cp_legacy}),
+    )
+    .await;
+    assert!(l_join2.ok, "{}", l_join2.message);
+    manage_ok(
+        &mut admin_ws,
+        ManagementCommand::ChannelPassword {
+            id: cp_legacy.clone(),
+            password: Some("cp-legacy-pass".into()),
+        },
+    )
+    .await;
+    let _ = wait_text_view_cleared(&mut b_ws, &cp_legacy, TEXT_VIEW_CLEARED_PASSWORD).await;
+    assert!(server
+        .app
+        .store
+        .channels()
+        .await
+        .unwrap()
+        .iter()
+        .any(|channel| channel.id == cp_legacy));
+    let l_move2 = run_command(
+        &mut l_ws,
+        json!({"type":"join","request":"l-cp-legacy-leave","channel":"lobby-voice"}),
+    )
+    .await;
+    assert!(l_move2.ok, "{}", l_move2.message);
+    wait_channel_removed(&server, &cp_legacy).await;
+
+    let remaining = server.app.store.channels().await.unwrap();
+    assert!(remaining.iter().all(|channel| channel.id != cp_clean
+        && channel.id != cfg_clean
+        && channel.id != cfg_legacy
+        && channel.id != cp_legacy));
+    a_ws.close(None).await.unwrap();
+    b_ws.close(None).await.unwrap();
+    l_ws.close(None).await.unwrap();
     admin_ws.close(None).await.unwrap();
     server.stop().await;
 }

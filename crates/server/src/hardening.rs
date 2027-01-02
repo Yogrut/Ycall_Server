@@ -30,6 +30,11 @@ pub const GLOBAL_DOWNLOAD_TICKETS: usize = 40;
 pub const HISTORY_BURST: f64 = 10.0;
 pub const HISTORY_PER_SECOND: f64 = 2.0;
 pub const HISTORY_CONCURRENCY: usize = 4;
+/// Fixed v2 `view_text` switch/password-attempt limiter. This is a code-level
+/// token bucket like the history bucket, not a HardeningSettings field and not
+/// part of quota-s5's configurable/default limits.
+pub const VIEW_TEXT_BURST: f64 = 10.0;
+pub const VIEW_TEXT_PER_SECOND: f64 = 2.0;
 pub const IMAGE_ANALYSIS_CONCURRENCY: usize = 2;
 pub const TRANSFER_IDLE: Duration = Duration::from_secs(30);
 pub const TOKEN_BUCKET_IDLE: Duration = Duration::from_secs(60);

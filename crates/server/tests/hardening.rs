@@ -559,6 +559,7 @@ impl Fixture {
                     scope: TextScope::Channel,
                     before: None,
                     limit: None,
+                    channel: None,
                 })
                 .unwrap()
                 .into(),
@@ -704,6 +705,7 @@ async fn hardening_settings_validate_push_audit_persist_and_expose_usage() {
                     request: format!("rate-{index}"),
                     text: format!("message {index}"),
                     scope: TextScope::Channel,
+                    channel: None,
                 },
             )
             .await;
@@ -716,6 +718,7 @@ async fn hardening_settings_validate_push_audit_persist_and_expose_usage() {
                 request: "rate-limited".into(),
                 text: "one too many".into(),
                 scope: TextScope::Channel,
+                channel: None,
             },
         )
         .await;
@@ -729,6 +732,7 @@ async fn hardening_settings_validate_push_audit_persist_and_expose_usage() {
                 request: "rate-refilled".into(),
                 text: "refilled".into(),
                 scope: TextScope::Channel,
+                channel: None,
             },
         )
         .await;
@@ -1063,6 +1067,7 @@ async fn quota_409_disk_threshold_507_and_calibration_failure_keep_chat_alive() 
                 request: "text-during-calibration-failure".into(),
                 text: "chat still works".into(),
                 scope: TextScope::Channel,
+                channel: None,
             },
         )
         .await;

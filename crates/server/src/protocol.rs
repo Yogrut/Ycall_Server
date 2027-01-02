@@ -382,12 +382,31 @@ pub enum Command {
         text: String,
         #[serde(default)]
         scope: TextScope,
+        /// v2 channel-scope target text channel. Omitted by legacy clients;
+        /// v2 channel-scope commands must supply it. Server-scope messages
+        /// must not carry it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        channel: Option<String>,
+    },
+    ViewText {
+        request: String,
+        channel: String,
+        #[serde(default)]
+        password: String,
+    },
+    UnviewText {
+        request: String,
     },
     Attachment {
         request: String,
         file: String,
         #[serde(default)]
         text: String,
+        /// v2 explicit target text channel; must not be sent by legacy clients.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        channel: Option<String>,
     },
     History {
         request: String,
@@ -397,6 +416,11 @@ pub enum Command {
         before: Option<String>,
         #[serde(default)]
         limit: Option<u16>,
+        /// v2 explicit target text channel for channel-scope history. Omitted
+        /// by legacy clients and rejected for server scope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        channel: Option<String>,
     },
     VoiceStop {
         request: String,
@@ -432,6 +456,8 @@ impl Command {
             | Self::ClaimPrivilege { request, .. }
             | Self::Join { request, .. }
             | Self::Text { request, .. }
+            | Self::ViewText { request, .. }
+            | Self::UnviewText { request }
             | Self::Attachment { request, .. }
             | Self::History { request, .. }
             | Self::VoiceStop { request }
@@ -713,6 +739,13 @@ pub enum Event {
         messages: Vec<HistoryMessage>,
         #[serde(default)]
         next: Option<String>,
+    },
+    /// A v2 text view was cleared by the server (permission loss, password
+    /// change, channel deletion, or another forced invalidation). Legacy
+    /// sessions never receive this event.
+    TextViewCleared {
+        channel: String,
+        reason: String,
     },
     FileDeleted {
         channel: String,

@@ -251,6 +251,7 @@ async fn message_rate_limit_is_per_uid_shared_across_scopes_and_keeps_connection
                 scope: TextScope::Channel,
                 request: format!("burst-{index}"),
                 text: format!("message {index}"),
+                channel: None,
             },
         )
         .await;
@@ -262,6 +263,7 @@ async fn message_rate_limit_is_per_uid_shared_across_scopes_and_keeps_connection
                 scope: TextScope::Server,
                 request: "limited".into(),
                 text: "too fast".into(),
+                channel: None,
             })
             .unwrap()
             .into(),
@@ -303,6 +305,7 @@ async fn message_rate_limit_is_per_uid_shared_across_scopes_and_keeps_connection
             scope: TextScope::Channel,
             request: "separate".into(),
             text: "other uid".into(),
+            channel: None,
         },
     )
     .await;
@@ -630,6 +633,7 @@ async fn hardening_logs_never_expose_message_text_filenames_tokens_or_full_addre
             request: "privacy-text".into(),
             text: message_body.clone(),
             scope: ycall_server::protocol::TextScope::Channel,
+            channel: None,
         },
     )
     .await;
@@ -1457,7 +1461,8 @@ async fn client_management_internal_failures_roll_back_without_exposing_storage_
             Command::Text {
                 scope: ycall_server::protocol::TextScope::Server,
                 request: "still-denied".into(),
-                text: "denied".into()
+                text: "denied".into(),
+                channel: None,
             }
         )
         .await
@@ -1630,7 +1635,8 @@ async fn signed_administrators_control_live_clients_and_members_cannot_forge_aut
             Command::Text {
                 scope: ycall_server::protocol::TextScope::Server,
                 request: "denied".into(),
-                text: "denied".into()
+                text: "denied".into(),
+                channel: None,
             }
         )
         .await
@@ -1650,7 +1656,8 @@ async fn signed_administrators_control_live_clients_and_members_cannot_forge_aut
             Command::Text {
                 scope: ycall_server::protocol::TextScope::Channel,
                 request: "text".into(),
-                text: "hello".into()
+                text: "hello".into(),
+                channel: None,
             }
         )
         .await
@@ -1701,7 +1708,8 @@ async fn signed_administrators_control_live_clients_and_members_cannot_forge_aut
             Command::Text {
                 scope: ycall_server::protocol::TextScope::Channel,
                 request: "private".into(),
-                text: "only-here".into()
+                text: "only-here".into(),
+                channel: None,
             }
         )
         .await
@@ -1738,7 +1746,8 @@ async fn signed_administrators_control_live_clients_and_members_cannot_forge_aut
             Command::Text {
                 scope: ycall_server::protocol::TextScope::Channel,
                 request: "stale".into(),
-                text: "denied".into()
+                text: "denied".into(),
+                channel: None,
             }
         )
         .await
@@ -2428,6 +2437,7 @@ async fn text_channels_reject_voice_and_type_changes_even_when_empty() {
                 scope: ycall_server::protocol::TextScope::Channel,
                 request: "text".into(),
                 text: "hello text channel".into(),
+                channel: None,
             })
             .unwrap()
             .into(),
@@ -4533,7 +4543,8 @@ async fn groups_scope_live_revocation_and_protected_admin_survive_hostile_comman
             Command::Text {
                 scope: ycall_server::protocol::TextScope::Channel,
                 request: "hidden-message".into(),
-                text: "not readable".into()
+                text: "not readable".into(),
+                channel: None,
             }
         )
         .await
@@ -4997,7 +5008,8 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
             Command::Text {
                 request: "channel cannot broadcast".into(),
                 text: "forbidden".into(),
-                scope: TextScope::Server
+                scope: TextScope::Server,
+                channel: None,
             }
         )
         .await
@@ -5009,7 +5021,8 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
             Command::Text {
                 request: "local".into(),
                 text: "only A".into(),
-                scope: TextScope::Channel
+                scope: TextScope::Channel,
+                channel: None,
             }
         )
         .await
@@ -5021,7 +5034,8 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
             Command::Text {
                 request: "server permission is not channel permission".into(),
                 text: "denied channel".into(),
-                scope: TextScope::Channel
+                scope: TextScope::Channel,
+                channel: None,
             }
         )
         .await
@@ -5052,7 +5066,8 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
             Command::Text {
                 request: "broadcast".into(),
                 text: "all online members".into(),
-                scope: TextScope::Server
+                scope: TextScope::Server,
+                channel: None,
             }
         )
         .await
@@ -5083,7 +5098,8 @@ async fn server_text_requires_server_group_and_reaches_all_rooms_while_channel_t
             Command::Text {
                 request: "revoked on same socket".into(),
                 text: "revoked".into(),
-                scope: TextScope::Server
+                scope: TextScope::Server,
+                channel: None,
             }
         )
         .await

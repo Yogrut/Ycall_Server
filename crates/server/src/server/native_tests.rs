@@ -470,8 +470,8 @@ async fn native_fanout_isolates_channels_and_stops_old_routes_on_move_revoke_and
         .await
         .unwrap();
     {
-        let hub = app.hub.lock().await;
-        tokio::time::timeout(Duration::from_secs(2), refresh_access(&app, &hub))
+        let mut hub = app.hub.lock().await;
+        tokio::time::timeout(Duration::from_secs(2), refresh_access(&app, &mut hub))
             .await
             .unwrap()
             .unwrap();

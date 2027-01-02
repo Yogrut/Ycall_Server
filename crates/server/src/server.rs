@@ -5,13 +5,14 @@ use crate::{
     hardening::{
         error_category, Quota, QuotaReservation, TokenBuckets, TransferGuard, TransferLimiter,
         HISTORY_BURST, HISTORY_CONCURRENCY, HISTORY_PER_SECOND, IMAGE_ANALYSIS_CONCURRENCY,
+        VIEW_TEXT_BURST, VIEW_TEXT_PER_SECOND,
     },
     history, identity,
     media::{OpusPacket, MAX_PACKET_AGE, TRACKS},
     protocol::{
         Channel, ChannelKind, ChannelPasswordChange, ChatSettings, Command, Event, FileEntry,
-        HardeningSettings, ManagementCommand, Member, Permissions, ServerConfig, ServerInfo,
-        ServerSettings, Snapshot, StorageUsage, TextScope, CHANNEL_MODEL_V2, VERSION,
+        HardeningSettings, HistoryMessage, ManagementCommand, Member, Permissions, ServerConfig,
+        ServerInfo, ServerSettings, Snapshot, StorageUsage, TextScope, CHANNEL_MODEL_V2, VERSION,
     },
     store::{AdminActor, Busy, Rejected, Store},
 };
@@ -73,6 +74,10 @@ struct Session {
     token: String,
     /// Negotiated once during Auth and fixed for the lifetime of this session.
     mode: SessionMode,
+    /// v2 text-view state. `view` is the single currently viewed text channel
+    /// (not a membership/voice location); `unlocked` stays in session memory
+    /// until a password change, channel deletion, or connection end.
+    text: RwLock<TextState>,
     files: RwLock<FileScope>,
     access: RwLock<AccessState>,
     priority: Arc<AtomicBool>,
@@ -92,6 +97,11 @@ struct Session {
     close_cause: RwLock<Option<CloseCause>>,
     reconnected: bool,
     inherited_channel: bool,
+}
+#[derive(Default)]
+struct TextState {
+    view: Option<String>,
+    unlocked: HashSet<String>,
 }
 /// Runtime state copied from a same-UID session being replaced by S2 takeover.
 struct TakeoverState {
@@ -149,10 +159,24 @@ const LEGACY_CLIENTS_DENIED: &str = "客户端版本过旧，请升级后连接"
 const UNSUPPORTED_CHANNEL_MODEL: &str = "不支持的频道模型版本";
 const TEXT_CHANNEL_JOIN_REJECTED: &str = "文字频道不能加入，请查看该频道";
 const NO_VOICE_REJECTED: &str = "当前未加入语音频道，请先加入语音频道";
-/// v2 text-channel commands are added in stage 3. Until then the legacy
-/// channel-scoped text shapes are rejected for v2 sessions instead of being
-/// silently interpreted against the voice channel.
-const V2_TEXT_UNAVAILABLE: &str = "新版频道模型尚未启用文字频道操作";
+const TEXT_TARGET_UNAVAILABLE: &str = "频道不存在或没有访问权限";
+const TEXT_CHANNEL_REQUIRED: &str = "请指定目标频道";
+const TEXT_VIEW_VOICE_REJECTED: &str = "只能查看文字频道，不能查看语音频道";
+const TEXT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送文字";
+const ATTACHMENT_SEND_VOICE_REJECTED: &str = "语音频道不支持发送附件";
+const HISTORY_VOICE_REJECTED: &str = "语音频道不支持读取文字历史";
+const TEXT_VIEW_PERMISSION_REJECTED: &str = "没有查看此频道消息的权限";
+const TEXT_READ_PERMISSION_REJECTED: &str = "没有读取此频道消息的权限";
+const TEXT_PASSWORD_REQUIRED: &str = "此频道需要密码，请先查看该频道并输入密码";
+const TEXT_NOT_VIEWING: &str = "当前未查看该频道，请先查看该频道";
+const SERVER_TEXT_CHANNEL_REJECTED: &str = "服务器消息不能指定频道";
+const SERVER_HISTORY_CHANNEL_REJECTED: &str = "服务器历史不能指定频道";
+const TEXT_VIEW_CONFIG_CHANGED: &str = "频道配置已改变，请重新查看";
+const TEXT_VIEW_PASSWORD_BUSY: &str = "身份验证繁忙，请稍后重试";
+const TEXT_VIEW_RATE_REJECTED: &str = "切换文字频道过于频繁，请稍后再试";
+const TEXT_VIEW_CLEARED_PASSWORD: &str = "频道密码已更改，请重新查看";
+const TEXT_VIEW_CLEARED_PERMISSION: &str = "没有查看此频道消息的权限";
+const TEXT_VIEW_CLEARED_DELETED: &str = "频道已删除";
 pub struct App {
     pub config: Config,
     pub store: Store,
@@ -165,6 +189,7 @@ pub struct App {
     attempts: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     message_buckets: TokenBuckets,
     history_buckets: TokenBuckets,
+    view_buckets: TokenBuckets,
     pub(crate) history_slots: Arc<Semaphore>,
     pub(crate) image_analysis: Arc<Semaphore>,
     pub(crate) quota: Arc<Quota>,
@@ -223,6 +248,36 @@ impl Session {
         if slot.is_none() {
             *slot = Some(cause);
         }
+    }
+    fn text_view(&self) -> Option<String> {
+        self.text.read().unwrap().view.clone()
+    }
+    fn text_unlocked(&self, channel: &str) -> bool {
+        self.text.read().unwrap().unlocked.contains(channel)
+    }
+    /// Force-clear the currently viewed channel (if it matches) and notify
+    /// only v2 sessions. Permission revocation keeps existing password
+    /// unlocks; password changes and deletion remove them.
+    fn force_clear_text_view(&self, channel: &str, reason: &str, remove_unlock: bool) -> bool {
+        let mut state = self.text.write().unwrap();
+        let cleared = state.view.as_deref() == Some(channel);
+        if cleared {
+            state.view = None;
+        }
+        if remove_unlock {
+            state.unlocked.remove(channel);
+        }
+        drop(state);
+        if cleared && self.mode == SessionMode::V2 {
+            self.emit(Event::TextViewCleared {
+                channel: channel.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+        cleared
+    }
+    fn remove_text_unlock(&self, channel: &str) {
+        self.text.write().unwrap().unlocked.remove(channel);
     }
     async fn stop_voice(&self) {
         // Invalidate queued media and pending handshakes before joining their owner.
@@ -291,6 +346,7 @@ impl App {
             attempts: std::sync::Mutex::new(HashMap::new()),
             message_buckets: TokenBuckets::new(),
             history_buckets: TokenBuckets::new(),
+            view_buckets: TokenBuckets::new(),
             history_slots: Arc::new(Semaphore::new(HISTORY_CONCURRENCY)),
             image_analysis: Arc::new(Semaphore::new(IMAGE_ANALYSIS_CONCURRENCY)),
             quota,
@@ -349,6 +405,10 @@ impl App {
     fn allow_history(&self, uid: &str) -> bool {
         self.history_buckets
             .allow(uid, HISTORY_BURST, HISTORY_PER_SECOND, Instant::now())
+    }
+    fn allow_view_text(&self, uid: &str) -> bool {
+        self.view_buckets
+            .allow(uid, VIEW_TEXT_BURST, VIEW_TEXT_PER_SECOND, Instant::now())
     }
     pub(crate) fn transfer_idle(&self) -> Duration {
         crate::hardening::transfer_idle_timeout(
@@ -566,10 +626,11 @@ impl App {
     }
     pub(crate) async fn file_deleted(&self, channel: &str, id: String) {
         let hub = self.hub.lock().await;
-        for session in hub.sessions.values().filter(|s| {
-            s.member.read().unwrap().channel.as_deref() == Some(channel)
-                && s.can(ListFiles, channel)
-        }) {
+        for session in hub
+            .sessions
+            .values()
+            .filter(|s| receives_file_event(&hub, s, channel))
+        {
             session.emit(Event::FileDeleted {
                 channel: channel.to_owned(),
                 file: id.clone(),
@@ -705,18 +766,43 @@ impl App {
         Ok(())
     }
 }
-async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) {
-    if hub
-        .sessions
-        .values()
-        .any(|s| s.member.read().unwrap().channel.as_deref() == Some(channel.as_str()))
-    {
-        return;
+/// Remove a temporary channel when no session occupies it either by its
+/// legacy/v2 voice location or by a v2 text view. Returns whether the room was
+/// removed from the hub (so callers can decide whether a snapshot is needed).
+async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) -> bool {
+    let occupied = hub.sessions.values().any(|s| {
+        if s.member.read().unwrap().channel.as_deref() == Some(channel.as_str()) {
+            return true;
+        }
+        s.text.read().unwrap().view.as_deref() == Some(channel.as_str())
+    });
+    if occupied {
+        return false;
     }
     match app.store.cleanup_channels(Some(channel)).await {
         Ok(deleted) => {
+            let removed = !deleted.channels.is_empty();
             hub.rooms
                 .retain(|room| !deleted.channels.contains(&room.channel.id));
+            if removed {
+                // Temporary cleanup removes DB channel rows/permissions too.
+                // Drop the corresponding projection/unlock entries from every
+                // live session so Snapshot.access and in-memory unlocks do not
+                // retain a deleted channel id until some later refresh.
+                let removed_ids: HashSet<String> = deleted.channels.iter().cloned().collect();
+                for session in hub.sessions.values() {
+                    {
+                        let mut access = session.access.write().unwrap();
+                        access
+                            .channels
+                            .retain(|entry| !removed_ids.contains(&entry.channel));
+                    }
+                    {
+                        let mut text = session.text.write().unwrap();
+                        text.unlocked.retain(|id| !removed_ids.contains(id));
+                    }
+                }
+            }
             if !deleted.attachments.is_empty() {
                 let app = Arc::clone(app);
                 // File removal runs after the room is usable again, never while
@@ -732,22 +818,27 @@ async fn cleanup_empty_channel(app: &Arc<App>, hub: &mut Hub, channel: String) {
                     }
                 });
             }
+            removed
         }
-        Err(error) => tracing::error!(%error,"temporary channel cleanup failed"),
+        Err(error) => {
+            tracing::error!(%error,"temporary channel cleanup failed");
+            false
+        }
     }
 }
-/// Remove a finished session from the hub and release any channel it alone
-/// occupied. This also runs for a session replaced by S2 takeover: the
-/// replacement already owns the map entry, so only a location it did not
-/// inherit is considered. If the replacement has disconnected before this old
-/// task runs, nothing holds the old channel either and an empty temporary
-/// channel must still be cleaned up.
+/// Remove a finished session from the hub and release any channels it occupied.
+/// Voice locations follow the existing takeover inheritance rules; v2 text
+/// views are never inherited by a replacement, so the old text channel is
+/// always released. If the replacement has already disconnected before this
+/// old task runs, nothing holds the old channels either and empty temporary
+/// channels must still be cleaned up.
 async fn finish_session_cleanup(
     app: &Arc<App>,
     hub: &mut Hub,
     uid: &str,
     session: &Arc<Session>,
     old_channel: Option<String>,
+    old_text_channel: Option<String>,
 ) {
     let still_current = hub
         .sessions
@@ -755,10 +846,18 @@ async fn finish_session_cleanup(
         .is_some_and(|current| Arc::ptr_eq(current, session));
     if still_current {
         hub.sessions.remove(uid);
-        // A v2 session without a voice location never appeared in other
-        // viewers' member lists, so removing it needs no cleanup or refresh.
+        let mut notify_needed = old_channel.is_some();
         if let Some(old_channel) = old_channel {
             cleanup_empty_channel(app, hub, old_channel).await;
+        }
+        if let Some(old_text_channel) = old_text_channel {
+            // Text views are not in member snapshots; only a deleted temporary
+            // channel changes the publicly visible channel list.
+            if cleanup_empty_channel(app, hub, old_text_channel).await {
+                notify_needed = true;
+            }
+        }
+        if notify_needed {
             notify(hub);
         }
         return;
@@ -767,12 +866,372 @@ async fn finish_session_cleanup(
         .sessions
         .get(uid)
         .is_none_or(|current| current.member.read().unwrap().channel != old_channel);
+    let mut notify_needed = false;
     if old_channel_released {
         if let Some(old_channel) = old_channel {
             cleanup_empty_channel(app, hub, old_channel).await;
-            notify(hub);
+            notify_needed = true;
         }
     }
+    if let Some(old_text_channel) = old_text_channel {
+        if cleanup_empty_channel(app, hub, old_text_channel).await {
+            notify_needed = true;
+        }
+    }
+    if notify_needed {
+        notify(hub);
+    }
+}
+/// Shared snapshot visibility rule for a non-self member. Reconnect notices use
+/// the same rule so a hidden member is never announced to viewers who cannot
+/// see them in Snapshot.members.
+fn member_visible_to_viewer(
+    hub: &Hub,
+    viewer_is_v2: bool,
+    access: &AccessState,
+    member: &Member,
+) -> bool {
+    // Legacy snapshots never contain a null channel: v2 sessions with no voice
+    // location are simply absent from the member list.
+    let Some(channel) = member.channel.as_deref() else {
+        return false;
+    };
+    // v2 viewers only see voice occupants: legacy sessions sitting in a text
+    // channel are not voice members.
+    if viewer_is_v2
+        && !hub
+            .rooms
+            .iter()
+            .any(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Voice)
+    {
+        return false;
+    }
+    access.can(ViewChannel, Some(channel)) && access.can(Subscribe, Some(channel))
+}
+/// True for sessions that should receive a channel-scoped Text/Attachment
+/// event. v2 is the union of active viewers of this text target with live
+/// View+Subscribe+ReadMessages (and unlock when protected); legacy keeps its
+/// old current-channel + ReadMessages rule so old clients do not lose messages.
+fn receives_channel_event(hub: &Hub, session: &Session, channel: &str) -> bool {
+    if session.cancel.is_cancelled() {
+        return false;
+    }
+    match session.mode {
+        SessionMode::Legacy => {
+            session.member.read().unwrap().channel.as_deref() == Some(channel)
+                && session.can(ReadMessages, channel)
+        }
+        SessionMode::V2 => {
+            let (viewed, unlocked) = {
+                let state = session.text.read().unwrap();
+                (
+                    state.view.as_deref() == Some(channel),
+                    state.unlocked.contains(channel),
+                )
+            };
+            if !viewed {
+                return false;
+            }
+            let Some(room) = hub
+                .rooms
+                .iter()
+                .find(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Text)
+            else {
+                return false;
+            };
+            if room.channel.password_required && !unlocked {
+                return false;
+            }
+            let access = session.access.read().unwrap();
+            access.can(ViewChannel, Some(channel))
+                && access.can(Subscribe, Some(channel))
+                && access.can(ReadMessages, Some(channel))
+        }
+    }
+}
+/// Audience for channel-scoped FileDeleted: legacy current-channel sessions
+/// keep their old rule; v2 sessions receive it only while viewing a Text
+/// target and holding ListFiles (HTTP target auth for file operations itself
+/// remains a later stage). Voice location alone never subscribes a v2 session.
+fn receives_file_event(hub: &Hub, session: &Session, channel: &str) -> bool {
+    if session.cancel.is_cancelled() {
+        return false;
+    }
+    match session.mode {
+        SessionMode::Legacy => {
+            session.member.read().unwrap().channel.as_deref() == Some(channel)
+                && session.can(ListFiles, channel)
+        }
+        SessionMode::V2 => {
+            let (viewed, unlocked) = {
+                let state = session.text.read().unwrap();
+                (
+                    state.view.as_deref() == Some(channel),
+                    state.unlocked.contains(channel),
+                )
+            };
+            if !viewed {
+                return false;
+            }
+            let Some(room) = hub
+                .rooms
+                .iter()
+                .find(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Text)
+            else {
+                return false;
+            };
+            if room.channel.password_required && !unlocked {
+                return false;
+            }
+            let access = session.access.read().unwrap();
+            access.can(ViewChannel, Some(channel))
+                && access.can(Subscribe, Some(channel))
+                && access.can(ReadMessages, Some(channel))
+                && access.can(ListFiles, Some(channel))
+        }
+    }
+}
+fn visible_text_room<'a>(hub: &'a Hub, access: &AccessState, channel: &str) -> Result<&'a Room> {
+    let room = hub
+        .rooms
+        .iter()
+        .find(|r| r.channel.id == channel)
+        .context(TEXT_TARGET_UNAVAILABLE)?;
+    if !access.can(ViewChannel, Some(channel)) {
+        bail!(TEXT_TARGET_UNAVAILABLE);
+    }
+    Ok(room)
+}
+fn require_text_unlocked(session: &Session, room: &Room, channel: &str) -> Result<()> {
+    if room.channel.password_required && !session.text_unlocked(channel) {
+        bail!(TEXT_PASSWORD_REQUIRED);
+    }
+    Ok(())
+}
+fn require_text_view(session: &Session, channel: &str) -> Result<()> {
+    if session.mode != SessionMode::V2 || session.text_view().as_deref() != Some(channel) {
+        bail!(TEXT_NOT_VIEWING);
+    }
+    Ok(())
+}
+/// Validate a v2 channel-scope text send: target exists and is visible, is a
+/// Text channel, the session's live capabilities on that target, its unlock
+/// state and its current text view all must permit it.
+fn authorize_text_send(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
+    let access = session.access.read().unwrap().clone();
+    let room = visible_text_room(hub, &access, channel)?;
+    if room.channel.kind != ChannelKind::Text {
+        bail!(TEXT_SEND_VOICE_REJECTED);
+    }
+    if !access.can(Subscribe, Some(channel)) || !access.can(ReadMessages, Some(channel)) {
+        bail!(TEXT_VIEW_PERMISSION_REJECTED);
+    }
+    if !access.can(Text, Some(channel)) {
+        bail!("没有发送频道消息的权限");
+    }
+    require_text_unlocked(session, room, channel)?;
+    require_text_view(session, channel)
+}
+/// Validate a v2 attachment publish target. Attachment writes are restricted
+/// to Text channels and require the same view/unlock context as text, plus
+/// Text+AttachFiles.
+fn authorize_attachment_send(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
+    let access = session.access.read().unwrap().clone();
+    let room = visible_text_room(hub, &access, channel)?;
+    if room.channel.kind != ChannelKind::Text {
+        bail!(ATTACHMENT_SEND_VOICE_REJECTED);
+    }
+    if !access.can(Subscribe, Some(channel)) || !access.can(ReadMessages, Some(channel)) {
+        bail!(TEXT_VIEW_PERMISSION_REJECTED);
+    }
+    if !access.can(Text, Some(channel)) {
+        bail!("没有发送消息的权限，请管理员授权");
+    }
+    if !access.can(AttachFiles, Some(channel)) {
+        bail!("没有发送附件的权限，请管理员授权");
+    }
+    require_text_unlocked(session, room, channel)?;
+    require_text_view(session, channel)
+}
+/// Validate a v2 channel-scope history target. Stage 3 is strictly Text-only
+/// (old Voice read-only archive is not part of this stage). History is an
+/// explicit read: it requires live ViewChannel+ReadMessages and unlock, but
+/// (like the plan's target matrix) not Subscribe or a current text view.
+fn authorize_text_history(hub: &Hub, session: &Session, channel: &str) -> Result<()> {
+    let access = session.access.read().unwrap().clone();
+    let room = visible_text_room(hub, &access, channel)?;
+    if room.channel.kind != ChannelKind::Text {
+        bail!(HISTORY_VOICE_REJECTED);
+    }
+    if !access.can(ReadMessages, Some(channel)) {
+        bail!(TEXT_READ_PERMISSION_REJECTED);
+    }
+    require_text_unlocked(session, room, channel)?;
+    Ok(())
+}
+/// Shared message-bucket + persistence + audience path for channel-scope text.
+/// Both legacy and v2 callers use the same per-UID bucket (never a per-target
+/// or per-mode bucket) and the same viewer/legacy union audience.
+async fn send_channel_text(
+    app: &Arc<App>,
+    hub: &Hub,
+    own: &Member,
+    channel: String,
+    text: String,
+) -> Result<()> {
+    if !app.allow_message(&own.uid) {
+        bail!("{MESSAGE_RATE_REJECTED}");
+    }
+    let message = app
+        .store
+        .append_text_message(
+            TextScope::Channel,
+            Some(channel.clone()),
+            own.uid.clone(),
+            own.nickname.clone(),
+            text.clone(),
+        )
+        .await?;
+    for target in hub
+        .sessions
+        .values()
+        .filter(|s| receives_channel_event(hub, s, &channel))
+    {
+        target.emit(Event::Text {
+            uid: own.uid.clone(),
+            nickname: own.nickname.clone(),
+            channel: channel.clone(),
+            text: text.clone(),
+            seq: Some(message.seq),
+            created_at: Some(message.created_at),
+        });
+    }
+    Ok(())
+}
+async fn send_server_text(
+    app: &Arc<App>,
+    hub: &Hub,
+    session: &Session,
+    own: &Member,
+    text: String,
+) -> Result<()> {
+    // Server broadcasts require a Server-scoped grant. A channel
+    // administrator cannot gain this through channel membership.
+    if !session.access.read().unwrap().can(ServerText, None) {
+        bail!("没有发送服务器消息的权限");
+    }
+    if !app.allow_message(&own.uid) {
+        bail!("{MESSAGE_RATE_REJECTED}");
+    }
+    let message = app
+        .store
+        .append_text_message(
+            TextScope::Server,
+            None,
+            own.uid.clone(),
+            own.nickname.clone(),
+            text.clone(),
+        )
+        .await?;
+    for target in hub.sessions.values().filter(|s| !s.cancel.is_cancelled()) {
+        target.emit(Event::ServerText {
+            uid: own.uid.clone(),
+            nickname: own.nickname.clone(),
+            text: text.clone(),
+            seq: Some(message.seq),
+            created_at: Some(message.created_at),
+        });
+    }
+    Ok(())
+}
+async fn publish_attachment(
+    app: &Arc<App>,
+    own: &Member,
+    channel: String,
+    file: String,
+    text: String,
+) -> Result<Event> {
+    if !app.allow_message(&own.uid) {
+        bail!("{MESSAGE_RATE_REJECTED}");
+    }
+    let message = app
+        .store
+        .append_attachment_message(
+            channel.clone(),
+            own.uid.clone(),
+            own.nickname.clone(),
+            file,
+            text,
+        )
+        .await?
+        .context("附件不存在、尚未上传完成、不属于你或已发布")?;
+    let attachment = message.attachment.context("附件元数据缺失")?;
+    Ok(Event::Attachment {
+        uid: own.uid.clone(),
+        nickname: own.nickname.clone(),
+        channel,
+        file: attachment,
+        text: message.text,
+        seq: Some(message.seq),
+        created_at: Some(message.created_at),
+    })
+}
+/// Shared history page path. History permission/target checks happen before
+/// this call; the per-UID history bucket and fixed concurrency semaphore stay
+/// unchanged, and cursors are bound to the resolved scope+target.
+async fn load_history_page(
+    app: &App,
+    uid: &str,
+    scope: TextScope,
+    db_channel: Option<String>,
+    before: Option<String>,
+    limit: usize,
+) -> Result<(Vec<HistoryMessage>, Option<String>)> {
+    let before = before
+        .as_deref()
+        .map(|raw| history::decode_history_cursor(raw, scope, db_channel.as_deref()))
+        .transpose()?;
+    let _history_permit = app
+        .history_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| anyhow::anyhow!("历史请求繁忙，请稍后重试"))?;
+    if !app.allow_history(uid) {
+        bail!("历史请求过于频繁，请稍后再试");
+    }
+    let candidates = app
+        .store
+        .history_messages(scope, db_channel.clone(), before, limit + 1)
+        .await?;
+    let candidate_count = candidates.len();
+    let mut messages = Vec::new();
+    let mut bytes = 2usize;
+    for message in candidates {
+        let len = serde_json::to_vec(&message)?.len();
+        let extra = len + usize::from(!messages.is_empty());
+        if !messages.is_empty() && bytes + extra > history::HISTORY_PAGE_BYTES {
+            break;
+        }
+        bytes += extra;
+        messages.push(message);
+        if messages.len() == limit {
+            break;
+        }
+    }
+    let has_more = messages.len() < candidate_count;
+    let next = if has_more {
+        messages.last().map(|message| {
+            history::encode_history_cursor(
+                scope,
+                db_channel.as_deref(),
+                message.created_at,
+                message.seq,
+            )
+        })
+    } else {
+        None
+    };
+    Ok((messages, next))
 }
 fn checked_file_session<'a>(
     hub: &'a Hub,
@@ -786,9 +1245,11 @@ fn checked_file_session<'a>(
         .find(|session| session.token == token && !session.cancel.is_cancelled())
         .ok_or_else(files::unauthorized)?;
     let own = session.member.read().unwrap();
-    // Stage 2 keeps the legacy current-channel file authorization for v2
-    // sessions that have a voice location; v2 without a voice location has no
-    // current channel and is denied until stage 4 adds target-based file auth.
+    // Stage 3 deliberately leaves HTTP file authorization unchanged: v2
+    // sessions that have a voice location still use the legacy current-channel
+    // file path, and v2 without a voice location has no current channel and is
+    // denied until stage 4 adds target-based file auth. A text_view does not
+    // grant HTTP file access in this stage.
     let Some(own_channel) = own.channel.as_deref() else {
         return Err(files::denied());
     };
@@ -821,22 +1282,7 @@ fn snapshot(hub: &Hub, viewer: &Session) -> Snapshot {
             if m.uid == own {
                 return true;
             }
-            // Legacy snapshots never contain a null channel: v2 sessions with
-            // no voice location are simply absent from the member list.
-            let Some(channel) = m.channel.as_deref() else {
-                return false;
-            };
-            // v2 viewers only see voice occupants (plus themselves): legacy
-            // sessions sitting in a text channel are not voice members.
-            if viewer_is_v2
-                && !hub
-                    .rooms
-                    .iter()
-                    .any(|r| r.channel.id == channel && r.channel.kind == ChannelKind::Voice)
-            {
-                return false;
-            }
-            access.can(ViewChannel, Some(channel)) && access.can(Subscribe, Some(channel))
+            member_visible_to_viewer(hub, viewer_is_v2, &access, &m)
         })
         .map(|s| {
             let mut member = s.member.read().unwrap().clone();
@@ -923,7 +1369,11 @@ fn permission_notice(hub: &Hub, old: &AccessState, new: &AccessState) -> Option<
 }
 // Hub ownership serializes permission mutations with file admission and command execution.
 // The database remains authoritative; replacing each snapshot cancels only revoked scopes.
-async fn refresh_access(app: &App, hub: &Hub) -> Result<()> {
+async fn refresh_access(app: &Arc<App>, hub: &mut Hub) -> Result<()> {
+    // v2 text views cleared by this refresh may release temporary text
+    // channels; cleanup runs after the sessions iteration to avoid borrowing
+    // the hub map while mutating it.
+    let mut cleanup_text_channels: HashSet<String> = HashSet::new();
     for target in hub.sessions.values() {
         if target.cancel.is_cancelled() {
             continue;
@@ -1025,6 +1475,44 @@ async fn refresh_access(app: &App, hub: &Hub) -> Result<()> {
         if let Some(message) = permission_notice(hub, &previous, &access) {
             target.emit(Event::Notice { message });
         }
+        // Losing ViewChannel/Subscribe/ReadMessages (or a protected channel's
+        // unlock) stops the v2 text view immediately without disconnecting the
+        // session. Loss of Text/AttachFiles alone keeps viewing but blocks
+        // later writes. A channel that disappeared (or changed kind) also
+        // clears its view and unlock.
+        if target.mode == SessionMode::V2 {
+            if let Some(view) = target.text_view() {
+                let room = hub.rooms.iter().find(|r| r.channel.id == view);
+                let (allowed, remove_unlock, reason) = match room {
+                    None => (false, true, TEXT_VIEW_CLEARED_DELETED),
+                    Some(room) if room.channel.kind != ChannelKind::Text => {
+                        (false, true, TEXT_VIEW_CLEARED_DELETED)
+                    }
+                    Some(room) => {
+                        let can_view = access.can(ViewChannel, Some(&view))
+                            && access.can(Subscribe, Some(&view))
+                            && access.can(ReadMessages, Some(&view));
+                        if !can_view {
+                            (false, false, TEXT_VIEW_CLEARED_PERMISSION)
+                        } else if room.channel.password_required && !target.text_unlocked(&view) {
+                            (false, false, TEXT_VIEW_CLEARED_PASSWORD)
+                        } else {
+                            (true, false, "")
+                        }
+                    }
+                };
+                if !allowed {
+                    let existing = room.is_some();
+                    target.force_clear_text_view(&view, reason, remove_unlock);
+                    if existing {
+                        cleanup_text_channels.insert(view);
+                    }
+                }
+            }
+        }
+    }
+    for channel in cleanup_text_channels {
+        cleanup_empty_channel(app, hub, channel).await;
     }
     // Push committed definitions only to current permission viewers. Request-less
     // updates share the existing response shape; ordinary members get no config.
@@ -1610,7 +2098,16 @@ async fn socket_session(app: Arc<App>, mut socket: WebSocket, peer: SocketAddr) 
     {
         let mut hub = app.hub.lock().await;
         let old_channel = session.member.read().unwrap().channel.clone();
-        finish_session_cleanup(&app, &mut hub, &uid, &session, old_channel).await;
+        let old_text_channel = session.text_view();
+        finish_session_cleanup(
+            &app,
+            &mut hub,
+            &uid,
+            &session,
+            old_channel,
+            old_text_channel,
+        )
+        .await;
     }
     let _ = writer.await;
     let cause = session
@@ -1648,6 +2145,26 @@ async fn check_channel_password(
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("身份验证繁忙，请稍后重新加入"))?;
+        crate::store::verify_channel_password(hash.clone(), password).await?;
+    }
+    Ok(hash)
+}
+/// v2 `view_text` password verification. Reuses the same Argon2/auth permit
+/// path as default-voice Auth and Join, with the view-specific busy wording.
+/// A target that disappeared while verifying is masked as the uniform
+/// unavailable response used by v2 target commands.
+async fn check_text_password(app: &App, channel: &str, password: String) -> Result<Option<String>> {
+    let hash = match app.store.channel_password_hash(channel.to_owned()).await {
+        Ok(hash) => hash,
+        Err(error) if error.to_string() == "频道不存在" => bail!(TEXT_TARGET_UNAVAILABLE),
+        Err(error) => return Err(error),
+    };
+    if let Some(hash) = &hash {
+        let _permit = app
+            .auth
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!(TEXT_VIEW_PASSWORD_BUSY))?;
         crate::store::verify_channel_password(hash.clone(), password).await?;
     }
     Ok(hash)
@@ -1852,6 +2369,7 @@ async fn admit(
     let session = Arc::new(Session {
         token: uuid::Uuid::new_v4().to_string(),
         mode,
+        text: RwLock::new(TextState::default()),
         files: RwLock::new(FileScope::new(&cancel)),
         access: RwLock::new(access),
         priority: Arc::new(AtomicBool::new(priority)),
@@ -1914,11 +2432,24 @@ async fn admit(
     notify(&hub);
     if old.is_some() {
         // At most one "reconnected" event for other online members; never a
-        // leave/join pair. The reconnecting member itself does not receive it.
+        // leave/join pair. Only viewers that can actually see the reconnecting
+        // member in their Snapshot.members receive it (same visibility rule),
+        // so hidden/voice-less members are not announced to unauthorized
+        // sessions. The reconnecting member itself does not receive it.
         let notice = format!("{nickname} 重新连接");
+        let new_member = session.member.read().unwrap().clone();
         for other in hub.sessions.values() {
             let other_uid = other.member.read().unwrap().uid.clone();
-            if other_uid != uid && !other.cancel.is_cancelled() {
+            if other_uid == uid || other.cancel.is_cancelled() {
+                continue;
+            }
+            let other_access = other.access.read().unwrap().clone();
+            if member_visible_to_viewer(
+                &hub,
+                other.mode == SessionMode::V2,
+                &other_access,
+                &new_member,
+            ) {
                 other.emit(Event::Notice {
                     message: notice.clone(),
                 });
@@ -1973,13 +2504,13 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             session.emit(Event::ServerSettings { request, settings });
         }
         Command::ClaimPrivilege { code, .. } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
                 bail!("连接已结束");
             }
             let uid = session.member.read().unwrap().uid.clone();
             app.store.claim_privilege(uid, code).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         Command::Join {
@@ -2030,81 +2561,172 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             if let Some(previous) = previous {
                 cleanup_empty_channel(app, &mut hub, previous).await;
             }
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
-        Command::Text { text, scope, .. } => {
-            if session.mode == SessionMode::V2 && scope == TextScope::Channel {
-                bail!(V2_TEXT_UNAVAILABLE);
+        Command::ViewText {
+            channel, password, ..
+        } => {
+            if session.mode == SessionMode::Legacy {
+                bail!(LEGACY_MODEL_REJECTED);
             }
-            // Persist and broadcast while holding the hub lock so live event
-            // order matches durable `seq` order across concurrent senders.
-            let hub = app.hub.lock().await;
-            let own = session.member.read().unwrap().clone();
-            if text.trim().is_empty() || text.len() > 4000 {
-                bail!("消息需 1–4000 字节");
+            // Pre-check target/type/permissions and current unlock state, then
+            // verify a password outside the hub lock (Argon2 under app.auth).
+            let (password_required, already_unlocked) = {
+                let hub = app.hub.lock().await;
+                if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                    bail!("连接已结束");
+                }
+                let access = session.access.read().unwrap().clone();
+                let room = visible_text_room(&hub, &access, &channel)?;
+                if room.channel.kind != ChannelKind::Text {
+                    bail!(TEXT_VIEW_VOICE_REJECTED);
+                }
+                if !access.can(Subscribe, Some(&channel))
+                    || !access.can(ReadMessages, Some(&channel))
+                {
+                    bail!(TEXT_VIEW_PERMISSION_REJECTED);
+                }
+                (
+                    room.channel.password_required,
+                    session.text_unlocked(&channel),
+                )
+            };
+            // Cheap target/type/permission checks passed; charge the fixed
+            // per-UID view bucket before any Argon2 verification. A wrong
+            // password consumes this bucket but never the message/history
+            // buckets and never changes the existing view state.
+            let uid = session.member.read().unwrap().uid.clone();
+            if !app.allow_view_text(&uid) {
+                bail!(TEXT_VIEW_RATE_REJECTED);
             }
-            match scope {
-                TextScope::Server => {
-                    // Server broadcasts require a Server-scoped grant. A channel
-                    // administrator cannot gain this through channel membership.
-                    if !session.access.read().unwrap().can(ServerText, None) {
-                        bail!("没有发送服务器消息的权限");
+            let verified_hash = if password_required && !already_unlocked {
+                Some(check_text_password(app, &channel, password).await?)
+            } else {
+                None
+            };
+            let mut hub = app.hub.lock().await;
+            if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                bail!("连接已结束");
+            }
+            let access = session.access.read().unwrap().clone();
+            let room = visible_text_room(&hub, &access, &channel)?;
+            if room.channel.kind != ChannelKind::Text {
+                bail!(TEXT_VIEW_VOICE_REJECTED);
+            }
+            if !access.can(Subscribe, Some(&channel)) || !access.can(ReadMessages, Some(&channel)) {
+                bail!(TEXT_VIEW_PERMISSION_REJECTED);
+            }
+            let required_now = room.channel.password_required;
+            let unlocked_now = session.text_unlocked(&channel);
+            if required_now && !unlocked_now {
+                // The channel became password-protected or its hash changed
+                // while we were verifying; never install a view with a stale
+                // password or a stale unlock.
+                let Some(verified) = verified_hash.as_ref() else {
+                    bail!(TEXT_VIEW_CONFIG_CHANGED);
+                };
+                let current = match app.store.channel_password_hash(channel.clone()).await {
+                    Ok(value) => value,
+                    Err(error) if error.to_string() == "频道不存在" => {
+                        bail!(TEXT_TARGET_UNAVAILABLE)
                     }
-                    if !app.allow_message(&own.uid) {
-                        bail!("{MESSAGE_RATE_REJECTED}");
+                    Err(error) => return Err(error),
+                };
+                if current != *verified {
+                    bail!(TEXT_VIEW_CONFIG_CHANGED);
+                }
+            }
+            let previous = {
+                let mut text = session.text.write().unwrap();
+                let previous = text.view.replace(channel.clone());
+                // Keep the in-memory unlock set bounded by current channels.
+                let valid: HashSet<&str> =
+                    hub.rooms.iter().map(|r| r.channel.id.as_str()).collect();
+                text.unlocked.retain(|id| valid.contains(id.as_str()));
+                if required_now {
+                    text.unlocked.insert(channel.clone());
+                } else {
+                    text.unlocked.remove(&channel);
+                }
+                previous
+            };
+            if let Some(previous) = previous {
+                if previous != channel && cleanup_empty_channel(app, &mut hub, previous).await {
+                    notify(&hub);
+                }
+            }
+        }
+        Command::UnviewText { .. } => {
+            if session.mode == SessionMode::Legacy {
+                bail!(LEGACY_MODEL_REJECTED);
+            }
+            let mut hub = app.hub.lock().await;
+            if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                bail!("连接已结束");
+            }
+            let previous = session.text.write().unwrap().view.take();
+            if let Some(previous) = previous {
+                if cleanup_empty_channel(app, &mut hub, previous).await {
+                    notify(&hub);
+                }
+            }
+        }
+        Command::Text {
+            text,
+            scope,
+            channel,
+            ..
+        } => {
+            if session.mode == SessionMode::Legacy {
+                // Legacy keeps its exact old shape and ordering; an explicit
+                // target field is a v2-only opt-in and is rejected as a
+                // business error without disconnecting the old client.
+                if channel.is_some() {
+                    bail!(LEGACY_MODEL_REJECTED);
+                }
+                // Persist and broadcast while holding the hub lock so live event
+                // order matches durable `seq` order across concurrent senders.
+                let hub = app.hub.lock().await;
+                let own = session.member.read().unwrap().clone();
+                if text.trim().is_empty() || text.len() > 4000 {
+                    bail!("消息需 1–4000 字节");
+                }
+                match scope {
+                    TextScope::Server => {
+                        send_server_text(app, &hub, session, &own, text).await?;
                     }
-                    let message = app
-                        .store
-                        .append_text_message(
-                            TextScope::Server,
-                            None,
-                            own.uid.clone(),
-                            own.nickname.clone(),
-                            text.clone(),
-                        )
-                        .await?;
-                    for target in hub.sessions.values().filter(|s| !s.cancel.is_cancelled()) {
-                        target.emit(Event::ServerText {
-                            uid: own.uid.clone(),
-                            nickname: own.nickname.clone(),
-                            text: text.clone(),
-                            seq: Some(message.seq),
-                            created_at: Some(message.created_at),
-                        });
+                    TextScope::Channel => {
+                        let channel = own.channel.clone().context("频道不存在")?;
+                        if !own.permissions.text {
+                            bail!("没有发送频道消息的权限");
+                        }
+                        send_channel_text(app, &hub, &own, channel, text).await?;
                     }
                 }
-                TextScope::Channel => {
-                    let channel = own.channel.clone().context("频道不存在")?;
-                    if !own.permissions.text {
-                        bail!("没有发送频道消息的权限");
+            } else {
+                let hub = app.hub.lock().await;
+                if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                    bail!("连接已结束");
+                }
+                let own = session.member.read().unwrap().clone();
+                match scope {
+                    TextScope::Server => {
+                        if channel.is_some() {
+                            bail!(SERVER_TEXT_CHANNEL_REJECTED);
+                        }
+                        if text.trim().is_empty() || text.len() > 4000 {
+                            bail!("消息需 1–4000 字节");
+                        }
+                        send_server_text(app, &hub, session, &own, text).await?;
                     }
-                    if !app.allow_message(&own.uid) {
-                        bail!("{MESSAGE_RATE_REJECTED}");
-                    }
-                    let message = app
-                        .store
-                        .append_text_message(
-                            TextScope::Channel,
-                            Some(channel.clone()),
-                            own.uid.clone(),
-                            own.nickname.clone(),
-                            text.clone(),
-                        )
-                        .await?;
-                    for target in hub.sessions.values().filter(|s| {
-                        !s.cancel.is_cancelled()
-                            && s.member.read().unwrap().channel.as_deref() == Some(channel.as_str())
-                            && s.can(ReadMessages, &channel)
-                    }) {
-                        target.emit(Event::Text {
-                            uid: own.uid.clone(),
-                            nickname: own.nickname.clone(),
-                            channel: channel.clone(),
-                            text: text.clone(),
-                            seq: Some(message.seq),
-                            created_at: Some(message.created_at),
-                        });
+                    TextScope::Channel => {
+                        let target = channel.context(TEXT_CHANNEL_REQUIRED)?;
+                        authorize_text_send(&hub, session, &target)?;
+                        if text.trim().is_empty() || text.len() > 4000 {
+                            bail!("消息需 1–4000 字节");
+                        }
+                        send_channel_text(app, &hub, &own, target, text).await?;
                     }
                 }
             }
@@ -2112,55 +2734,59 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
         Command::Voice { request } => {
             native::start(app, session, request, pending.voice_cancel).await?;
         }
-        Command::Attachment { file, text, .. } => {
-            if session.mode == SessionMode::V2 {
-                bail!(V2_TEXT_UNAVAILABLE);
-            }
-            // Validate before publishing: caption and file form one channel event.
-            if text.len() > 4000 {
-                bail!("消息长度不能超过 4000 字节");
-            }
-            // Persistence (`published=1` + message insert) and broadcast share the
-            // hub lock, so a failed DB write is never broadcast and live order
-            // matches history order.
-            let hub = app.hub.lock().await;
-            let own = session.member.read().unwrap().clone();
-            let channel = own.channel.clone().context("频道不存在")?;
-            if !own.permissions.text {
-                bail!("没有发送消息的权限，请管理员授权");
-            }
-            if !own.permissions.attach_files {
-                bail!("没有发送附件的权限，请管理员授权");
-            }
-            if !app.allow_message(&own.uid) {
-                bail!("{MESSAGE_RATE_REJECTED}");
-            }
-            let message = app
-                .store
-                .append_attachment_message(
-                    channel.clone(),
-                    own.uid.clone(),
-                    own.nickname.clone(),
-                    file,
-                    text,
-                )
-                .await?
-                .context("附件不存在、尚未上传完成、不属于你或已发布")?;
-            let attachment = message.attachment.context("附件元数据缺失")?;
-            let event = Event::Attachment {
-                uid: own.uid,
-                nickname: own.nickname,
-                channel: channel.clone(),
-                file: attachment,
-                text: message.text,
-                seq: Some(message.seq),
-                created_at: Some(message.created_at),
-            };
-            for target in hub.sessions.values().filter(|s| {
-                s.member.read().unwrap().channel.as_deref() == Some(channel.as_str())
-                    && s.can(ReadMessages, &channel)
-            }) {
-                target.emit(event.clone());
+        Command::Attachment {
+            file,
+            text,
+            channel,
+            ..
+        } => {
+            if session.mode == SessionMode::Legacy {
+                if channel.is_some() {
+                    bail!(LEGACY_MODEL_REJECTED);
+                }
+                // Validate before publishing: caption and file form one channel event.
+                if text.len() > 4000 {
+                    bail!("消息长度不能超过 4000 字节");
+                }
+                // Persistence (`published=1` + message insert) and broadcast share the
+                // hub lock, so a failed DB write is never broadcast and live order
+                // matches history order.
+                let hub = app.hub.lock().await;
+                let own = session.member.read().unwrap().clone();
+                let destination = own.channel.clone().context("频道不存在")?;
+                if !own.permissions.text {
+                    bail!("没有发送消息的权限，请管理员授权");
+                }
+                if !own.permissions.attach_files {
+                    bail!("没有发送附件的权限，请管理员授权");
+                }
+                let event = publish_attachment(app, &own, destination.clone(), file, text).await?;
+                for recipient in hub
+                    .sessions
+                    .values()
+                    .filter(|s| receives_channel_event(&hub, s, &destination))
+                {
+                    recipient.emit(event.clone());
+                }
+            } else {
+                let target = channel.context(TEXT_CHANNEL_REQUIRED)?;
+                let hub = app.hub.lock().await;
+                if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                    bail!("连接已结束");
+                }
+                let own = session.member.read().unwrap().clone();
+                authorize_attachment_send(&hub, session, &target)?;
+                if text.len() > 4000 {
+                    bail!("消息长度不能超过 4000 字节");
+                }
+                let event = publish_attachment(app, &own, target.clone(), file, text).await?;
+                for recipient in hub
+                    .sessions
+                    .values()
+                    .filter(|s| receives_channel_event(&hub, s, &target))
+                {
+                    recipient.emit(event.clone());
+                }
             }
         }
         Command::History {
@@ -2168,79 +2794,98 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             scope,
             before,
             limit,
+            channel,
         } => {
-            if session.mode == SessionMode::V2 && scope == TextScope::Channel {
-                bail!(V2_TEXT_UNAVAILABLE);
-            }
-            let own = session.member.read().unwrap().clone();
-            let limit = match limit {
-                None => history::HISTORY_PAGE_DEFAULT,
-                Some(value) if (1..=history::HISTORY_PAGE_MAX as u16).contains(&value) => {
-                    usize::from(value)
+            if session.mode == SessionMode::Legacy {
+                if channel.is_some() {
+                    bail!(LEGACY_MODEL_REJECTED);
                 }
-                Some(_) => bail!("历史条数需在 1–100"),
-            };
-            let (db_channel, event_channel) = match scope {
-                TextScope::Server => (None, None),
-                TextScope::Channel => {
-                    let channel = own.channel.clone().context("频道不存在")?;
-                    if !session.can(ReadMessages, &channel) {
-                        bail!("没有读取此频道消息的权限");
+                let own = session.member.read().unwrap().clone();
+                let limit = match limit {
+                    None => history::HISTORY_PAGE_DEFAULT,
+                    Some(value) if (1..=history::HISTORY_PAGE_MAX as u16).contains(&value) => {
+                        usize::from(value)
                     }
-                    (Some(channel.clone()), Some(channel))
-                }
-            };
-            let before = before
-                .as_deref()
-                .map(|raw| history::decode_history_cursor(raw, scope, db_channel.as_deref()))
-                .transpose()?;
-            let _history_permit = app
-                .history_slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| anyhow::anyhow!("历史请求繁忙，请稍后重试"))?;
-            if !app.allow_history(&own.uid) {
-                bail!("历史请求过于频繁，请稍后再试");
-            }
-            let candidates = app
-                .store
-                .history_messages(scope, db_channel.clone(), before, limit + 1)
-                .await?;
-            let candidate_count = candidates.len();
-            let mut messages = Vec::new();
-            let mut bytes = 2usize;
-            for message in candidates {
-                let len = serde_json::to_vec(&message)?.len();
-                let extra = len + usize::from(!messages.is_empty());
-                if !messages.is_empty() && bytes + extra > history::HISTORY_PAGE_BYTES {
-                    break;
-                }
-                bytes += extra;
-                messages.push(message);
-                if messages.len() == limit {
-                    break;
-                }
-            }
-            let has_more = messages.len() < candidate_count;
-            let next = if has_more {
-                messages.last().map(|message| {
-                    history::encode_history_cursor(
-                        scope,
-                        db_channel.as_deref(),
-                        message.created_at,
-                        message.seq,
-                    )
-                })
+                    Some(_) => bail!("历史条数需在 1–100"),
+                };
+                let (db_channel, event_channel) = match scope {
+                    TextScope::Server => (None, None),
+                    TextScope::Channel => {
+                        let channel = own.channel.clone().context("频道不存在")?;
+                        if !session.can(ReadMessages, &channel) {
+                            bail!("没有读取此频道消息的权限");
+                        }
+                        (Some(channel.clone()), Some(channel))
+                    }
+                };
+                let (messages, next) =
+                    load_history_page(app, &own.uid, scope, db_channel, before, limit).await?;
+                session.emit(Event::History {
+                    request,
+                    scope,
+                    channel: event_channel,
+                    messages,
+                    next,
+                });
             } else {
-                None
-            };
-            session.emit(Event::History {
-                request,
-                scope,
-                channel: event_channel,
-                messages,
-                next,
-            });
+                let own = session.member.read().unwrap().clone();
+                let (db_channel, event_channel) = match scope {
+                    TextScope::Server => {
+                        if channel.is_some() {
+                            bail!(SERVER_HISTORY_CHANNEL_REJECTED);
+                        }
+                        (None, None)
+                    }
+                    TextScope::Channel => {
+                        let target = channel.context(TEXT_CHANNEL_REQUIRED)?;
+                        {
+                            let hub = app.hub.lock().await;
+                            if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                                bail!("连接已结束");
+                            }
+                            authorize_text_history(&hub, session, &target)?;
+                        }
+                        (Some(target.clone()), Some(target))
+                    }
+                };
+                let limit = match limit {
+                    None => history::HISTORY_PAGE_DEFAULT,
+                    Some(value) if (1..=history::HISTORY_PAGE_MAX as u16).contains(&value) => {
+                        usize::from(value)
+                    }
+                    Some(_) => bail!("历史条数需在 1–100"),
+                };
+                let (messages, next) =
+                    load_history_page(app, &own.uid, scope, db_channel.clone(), before, limit)
+                        .await?;
+                // Channel-scope history is emitted only if the session still
+                // has live target permissions and unlock when the DB read
+                // finishes; a concurrent password change or revocation must
+                // not leak a stale page. (History is an on-demand target read
+                // and does not require a current text_view.)
+                if let Some(target) = db_channel.as_deref() {
+                    let hub = app.hub.lock().await;
+                    if session.cancel.is_cancelled() || app.shutdown.is_cancelled() {
+                        bail!("连接已结束");
+                    }
+                    authorize_text_history(&hub, session, target)?;
+                    session.emit(Event::History {
+                        request,
+                        scope,
+                        channel: event_channel,
+                        messages,
+                        next,
+                    });
+                } else {
+                    session.emit(Event::History {
+                        request,
+                        scope,
+                        channel: event_channel,
+                        messages,
+                        next,
+                    });
+                }
+            }
         }
         Command::VoiceStop { .. } => {
             session.stop_voice().await;
@@ -2273,7 +2918,7 @@ async fn handle(app: &Arc<App>, session: &Arc<Session>, pending: PendingCommand)
             }
             session.member.write().unwrap().channel = None;
             cleanup_empty_channel(app, &mut hub, previous).await;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         Command::Controls { send, receive, .. } => {
@@ -2362,33 +3007,33 @@ async fn apply_management(
     }
     match command {
         ManagementCommand::SaveGroup { config } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store.save_group(actor, config).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::RenameGroup { id, name } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store.rename_group(actor, id, name).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::DeleteGroup { id } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store.delete_group(actor, id).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::GroupDefaults { defaults } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store.save_group_defaults(actor, defaults).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::ServerGroups { uid, groups } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store.assign_server_groups(actor, uid, groups).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::ChannelGroup {
@@ -2396,17 +3041,17 @@ async fn apply_management(
             channel,
             group,
         } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store
                 .assign_channel_group(actor, uid, channel, group)
                 .await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::Administrator { uid, enabled } => {
-            let hub = app.hub.lock().await;
+            let mut hub = app.hub.lock().await;
             app.store.appoint_admin(actor, uid, enabled).await?;
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::RemoveMember {
@@ -2463,6 +3108,12 @@ async fn apply_management(
                     Some(crate::store::hash_channel_password(Some(value.clone())).await?)
                 }
             };
+            let password_change = match &config.password {
+                ChannelPasswordChange::Keep => None,
+                ChannelPasswordChange::Clear => Some(false),
+                ChannelPasswordChange::Set { .. } => Some(true),
+            };
+            let changed_kind = config.kind;
             let mut hub = app.hub.lock().await;
             let changed = config.id.clone();
             let previous_ids: HashSet<_> = hub.rooms.iter().map(|r| r.channel.id.clone()).collect();
@@ -2479,7 +3130,30 @@ async fn apply_management(
                 rooms.push(Room { channel, media });
             }
             hub.rooms = rooms;
-            refresh_access(app, &hub).await?;
+            let mut cleared_text_view = false;
+            if let (Some(id), Some(is_set)) = (changed.as_deref(), password_change) {
+                if changed_kind == ChannelKind::Text {
+                    for target in hub.sessions.values() {
+                        if target.mode != SessionMode::V2 {
+                            continue;
+                        }
+                        if is_set {
+                            if target.force_clear_text_view(id, TEXT_VIEW_CLEARED_PASSWORD, true) {
+                                cleared_text_view = true;
+                            }
+                        } else {
+                            target.remove_text_unlock(id);
+                        }
+                    }
+                    // A temporary Text channel whose last viewer was just
+                    // kicked to unviewed follows the normal empty-channel
+                    // cleanup rule (legacy current occupants still count).
+                    if cleared_text_view {
+                        cleanup_empty_channel(app, &mut hub, id.to_owned()).await;
+                    }
+                }
+            }
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
             let affected = hub.rooms.iter().find(|r| {
                 changed.as_ref().map_or_else(
@@ -2566,7 +3240,7 @@ async fn apply_management(
                     });
                 }
             }
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
         }
         ManagementCommand::ChannelPassword { id, password } => {
@@ -2579,12 +3253,33 @@ async fn apply_management(
             app.store
                 .set_channel_password_hash(actor, id.clone(), hash)
                 .await?;
-            let room = hub
-                .rooms
-                .iter_mut()
-                .find(|r| r.channel.id == id)
-                .context("频道状态不一致")?;
-            room.channel.password_required = required;
+            let room_kind = {
+                let room = hub
+                    .rooms
+                    .iter_mut()
+                    .find(|r| r.channel.id == id)
+                    .context("频道状态不一致")?;
+                room.channel.password_required = required;
+                room.channel.kind
+            };
+            let mut cleared_text_view = false;
+            if room_kind == ChannelKind::Text {
+                for target in hub.sessions.values() {
+                    if target.mode != SessionMode::V2 {
+                        continue;
+                    }
+                    if required {
+                        if target.force_clear_text_view(&id, TEXT_VIEW_CLEARED_PASSWORD, true) {
+                            cleared_text_view = true;
+                        }
+                    } else {
+                        target.remove_text_unlock(&id);
+                    }
+                }
+                if cleared_text_view {
+                    cleanup_empty_channel(app, &mut hub, id.clone()).await;
+                }
+            }
             notify(&hub);
         }
         ManagementCommand::DeleteChannel { id, .. } => {
@@ -2649,6 +3344,14 @@ async fn apply_management(
                         .collect(),
                 )
                 .await?;
+            // A deleted text channel can no longer be viewed (or unlocked)
+            // anywhere. v2 sessions only lose their text view/unlock and are
+            // never treated as voice occupants of a text channel.
+            for target in hub.sessions.values() {
+                if target.mode == SessionMode::V2 {
+                    target.force_clear_text_view(&id, TEXT_VIEW_CLEARED_DELETED, true);
+                }
+            }
             for (target, destination) in &targets {
                 target.stop_voice().await;
                 {
@@ -2660,7 +3363,7 @@ async fn apply_management(
                 target.priority.store(false, Ordering::Release);
             }
             hub.rooms.retain(|r| r.channel.id != id);
-            refresh_access(app, &hub).await?;
+            refresh_access(app, &mut hub).await?;
             notify(&hub);
             for observer in observers {
                 observer.emit(Event::Notice {
@@ -2816,7 +3519,7 @@ async fn remove_member(
     target.member.write().unwrap().channel = Some(destination);
     target.priority.store(false, Ordering::Release);
     cleanup_empty_channel(app, &mut hub, previous).await;
-    refresh_access(app, &hub).await?;
+    refresh_access(app, &mut hub).await?;
     notify(&hub);
     target.emit(Event::Notice {
         message: "你已被踢出频道，已返回默认频道".into(),
@@ -2908,7 +3611,7 @@ async fn remove_voice_member(
     target.member.write().unwrap().channel = destination;
     target.priority.store(false, Ordering::Release);
     cleanup_empty_channel(app, &mut hub, previous).await;
-    refresh_access(app, &hub).await?;
+    refresh_access(app, &mut hub).await?;
     notify(&hub);
     target.emit(Event::Notice {
         message: if returned {
@@ -3416,7 +4119,15 @@ mod tests {
         old.member.write().unwrap().channel = Some(temp.clone());
         let mut hub = app.hub.lock().await;
         hub.sessions.remove(&identity.uid);
-        finish_session_cleanup(&app, &mut hub, &identity.uid, &old, Some(temp.clone())).await;
+        finish_session_cleanup(
+            &app,
+            &mut hub,
+            &identity.uid,
+            &old,
+            Some(temp.clone()),
+            None,
+        )
+        .await;
         assert!(!hub.rooms.iter().any(|room| room.channel.id == temp));
         drop(hub);
         assert!(app
@@ -3771,5 +4482,105 @@ mod tests {
                 .unwrap()
                 .admin
         );
+    }
+
+    #[tokio::test]
+    async fn v2_view_text_password_verification_uses_auth_permits_and_reports_busy() {
+        use crate::protocol::{ChannelLifetime, ChannelUpdate};
+        let (_temp, app, public) = admission_fixture().await;
+        manage(
+            &app,
+            ManagementCommand::ConfigureChannel {
+                config: ChannelUpdate {
+                    audio_bitrate: None,
+                    description: None,
+                    id: None,
+                    name: "busy-text".into(),
+                    kind: ChannelKind::Text,
+                    lifetime: ChannelLifetime::Permanent,
+                    after: None,
+                    password: ChannelPasswordChange::Set {
+                        value: "busy-password".into(),
+                    },
+                    make_default: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let channel = app
+            .store
+            .channels()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|channel| channel.name == "busy-text")
+            .unwrap()
+            .id;
+        let identity = app
+            .store
+            .authenticate(public.clone(), String::new())
+            .await
+            .unwrap();
+        let (session, mut events) = admit(
+            &app,
+            "v2-busy".into(),
+            identity.uid.clone(),
+            SessionMode::V2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(events.recv().await, Some(Event::Welcome { .. })));
+
+        // Occupy both fixed auth permits: the pre-check passes, the password
+        // verification must fail fast with the view-specific busy wording and
+        // leave the view/lock state unchanged.
+        let permit1 = app.auth.clone().try_acquire_owned().unwrap();
+        let permit2 = app.auth.clone().try_acquire_owned().unwrap();
+        let error = handle(
+            &app,
+            &session,
+            PendingCommand {
+                command: Command::ViewText {
+                    request: "busy".into(),
+                    channel: channel.clone(),
+                    password: "busy-password".into(),
+                },
+                voice_cancel: session.cancel.child_token(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "身份验证繁忙，请稍后重试");
+        assert_eq!(session.text_view(), None);
+        drop(permit1);
+        drop(permit2);
+
+        // Once permits are available the same request succeeds and sets the
+        // view and unlock without needing another password for the same channel.
+        handle(
+            &app,
+            &session,
+            PendingCommand {
+                command: Command::ViewText {
+                    request: "ok".into(),
+                    channel: channel.clone(),
+                    password: "busy-password".into(),
+                },
+                voice_cancel: session.cancel.child_token(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.text_view().as_deref(), Some(channel.as_str()));
+        assert!(session.text_unlocked(&channel));
+        drop(events);
+        session.cancel.cancel();
+        app.hub.lock().await.sessions.remove(&identity.uid);
+        app.drain().await.unwrap();
     }
 }
